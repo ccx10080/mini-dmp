@@ -1,0 +1,54 @@
+# 生产高可用配置（PostgreSQL 外置元数据库 + Quartz 分布式集群 + Hazelcast TCP 集群 + Parquet 存算分离）
+# 启动命令示例：
+# java -jar mini-dmp.jar --spring.profiles.active=prod-pg
+
+spring:
+  datasource:
+    url: ${MINI_DMP_META_URL:jdbc:postgresql://127.0.0.1:5432/mini_dmp}
+    driver-class-name: org.postgresql.Driver
+    username: ${MINI_DMP_META_USER:postgres}
+    password: ${MINI_DMP_META_PASSWORD:postgres}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+
+  h2:
+    console:
+      enabled: false
+
+  sql:
+    init:
+      mode: never
+
+  quartz:
+    job-store-type: jdbc
+    jdbc:
+      initialize-schema: never
+    properties:
+      org:
+        quartz:
+          scheduler:
+            instanceName: MiniDmpClusterScheduler
+            instanceId: AUTO
+          jobStore:
+            class: org.springframework.scheduling.quartz.LocalDataSourceJobStore
+            driverDelegateClass: org.quartz.impl.jdbcjobstore.PostgreSQLDelegate
+            tablePrefix: QRTZ_
+            isClustered: true
+            clusterCheckinInterval: 15000
+          threadPool:
+            threadCount: 16
+
+mini-dmp:
+  duckdb:
+    # 多节点集群采用无状态内存 DuckDB 并发直读共享 Parquet（规避单文件写锁）
+    db-path: ":memory:"
+    auto-init-sample: false
+
+  hazelcast:
+    cluster-name: mini-dmp-prod-cluster
+    cache-ttl-seconds: 600
+    jet-enabled: true
+    multicast-enabled: false
+    # 多节点 TCP 发现列表（逗号分隔），例如 10.0.1.11,10.0.1.12
+    tcp-members: ${MINI_DMP_CLUSTER_MEMBERS:127.0.0.1}

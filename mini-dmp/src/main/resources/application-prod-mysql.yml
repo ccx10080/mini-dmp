@@ -1,0 +1,44 @@
+# 生产高可用配置（MySQL 外置元数据库 + Quartz 分布式集群 + Hazelcast TCP 集群）
+# 启动命令示例：
+# java -jar mini-dmp.jar --spring.profiles.active=prod-mysql
+
+spring:
+  datasource:
+    url: ${MINI_DMP_META_URL:jdbc:mysql://127.0.0.1:3306/mini_dmp?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: ${MINI_DMP_META_USER:root}
+    password: ${MINI_DMP_META_PASSWORD:root}
+
+  h2:
+    console:
+      enabled: false
+
+  sql:
+    init:
+      mode: never
+
+  quartz:
+    job-store-type: jdbc
+    jdbc:
+      initialize-schema: never
+    properties:
+      org:
+        quartz:
+          scheduler:
+            instanceName: MiniDmpClusterScheduler
+            instanceId: AUTO
+          jobStore:
+            class: org.springframework.scheduling.quartz.LocalDataSourceJobStore
+            driverDelegateClass: org.quartz.impl.jdbcjobstore.StdJDBCDelegate
+            tablePrefix: QRTZ_
+            isClustered: true
+            clusterCheckinInterval: 15000
+
+mini-dmp:
+  duckdb:
+    db-path: ":memory:"
+    auto-init-sample: false
+  hazelcast:
+    cluster-name: mini-dmp-prod-cluster
+    multicast-enabled: false
+    tcp-members: ${MINI_DMP_CLUSTER_MEMBERS:127.0.0.1}

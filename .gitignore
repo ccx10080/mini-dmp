@@ -1,0 +1,20 @@
+# macOS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# Backend build & runtime data
+mini-dmp/target/
+mini-dmp/data/
+mini-dmp/drivers/*.jar
+*.duckdb
+*.duckdb.wal
+*.mv.db
+*.trace.db
+*.log
+
+# Frontend dependencies & build
+mini-dmp-web/node_modules/
+mini-dmp-web/dist/
+.env.local

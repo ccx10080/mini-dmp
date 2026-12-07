@@ -1,0 +1,39 @@
+version: "1.0"
+kind: MetricSet
+metadata:
+  domain: trade
+  model: sm_trade_order
+
+modifiers:
+  - code: mod_paid
+    name: 已支付订单
+    sql: "t.order_status IN ('PAID', 'COMPLETED')"
+
+metrics:
+  - code: pay_amount
+    name: 支付金额
+    type: ATOMIC
+    agg: SUM
+    expr: "t.pay_amt"
+    filters: [mod_paid]
+    unit: 元
+    format: "#,##0.00"
+    biz_caliber: "已支付订单的实付金额总和"
+
+  - code: paid_order_cnt
+    name: 支付订单数
+    type: ATOMIC
+    agg: COUNT_DISTINCT
+    expr: "t.order_id"
+    filters: [mod_paid]
+    unit: 笔
+    format: "#,##0"
+    biz_caliber: "已完成支付的去重订单数"
+
+  - code: aov
+    name: 客单价
+    type: COMPOSITE
+    formula: "CASE WHEN COUNT(DISTINCT t.order_id) = 0 THEN 0 ELSE SUM(t.pay_amt) / COUNT(DISTINCT t.order_id) END"
+    unit: 元
+    format: "#,##0.00"
+    biz_caliber: "支付金额除以支付订单数"

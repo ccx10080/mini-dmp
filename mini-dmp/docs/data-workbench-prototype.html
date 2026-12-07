@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mini-dmp · 数据研发工作台（DAG 拖拽流水线原型）</title>
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --subtle: #f8fafc;
+      --border: #e5e8ef;
+      --text: #1d2129;
+      --text-2: #64748b;
+      --muted: #94a3b8;
+      --accent: #165dff;
+      --accent-soft: rgba(22, 93, 255, 0.08);
+      --cyan: #0fc6c2;
+      --green: #00b42a;
+      --orange: #ff7d00;
+      --red: #f53f3f;
+      --purple: #722ed1;
+      --indigo: #3491fa;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Inter", sans-serif;
+      background: var(--bg); color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    .app { display: flex; flex-direction: column; height: 100vh; }
+
+    /* 顶部总调度栏 */
+    .topbar {
+      height: 56px; background: var(--surface); border-bottom: 1px solid var(--border);
+      padding: 0 18px; display: flex; align-items: center; justify-content: space-between;
+      flex-shrink: 0; z-index: 20;
+    }
+    .topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; padding-right: 12px; border-right: 1px solid var(--border); }
+    .brand-dot { width: 24px; height: 24px; border-radius: 7px; background: linear-gradient(135deg, #165dff, #0fc6c2); display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; font-weight: 800; }
+    .wf-select {
+      padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px;
+      font-size: 13px; font-weight: 600; background: var(--subtle); color: var(--text);
+    }
+    .cron-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+      border-radius: 7px; background: var(--accent-soft); color: var(--accent);
+      font-size: 12px; font-weight: 600; cursor: pointer; border: 1px solid rgba(22,93,255,0.2);
+    }
+    .btn {
+      padding: 6px 13px; border-radius: 7px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 12.5px; font-weight: 500; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn-primary:hover { background: #0e4de0; color: #fff; }
+    .btn-danger { color: var(--red); border-color: rgba(245,63,63,0.3); }
+    .btn-danger:hover { background: rgba(245,63,63,0.06); border-color: var(--red); color: var(--red); }
+    .toggle-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-2); cursor: pointer; }
+
+    /* 主体三栏 */
+    .workspace { display: flex; flex: 1; min-height: 0; }
+
+    /* 左侧节点库 */
+    .palette {
+      width: 216px; background: var(--surface); border-right: 1px solid var(--border);
+      padding: 14px 12px; overflow-y: auto; flex-shrink: 0;
+    }
+    .palette-title { font-size: 11.5px; font-weight: 700; color: var(--muted); letter-spacing: 0.4px; margin: 4px 4px 10px; text-transform: uppercase; }
+    .palette-item {
+      display: flex; align-items: center; gap: 10px; padding: 9px 11px; margin-bottom: 8px;
+      border: 1px solid var(--border); border-radius: 9px; background: var(--subtle);
+      cursor: grab; transition: all 0.15s; user-select: none;
+    }
+    .palette-item:hover { border-color: var(--accent); background: var(--surface); box-shadow: 0 3px 10px rgba(22,93,255,0.08); transform: translateY(-1px); }
+    .p-icon { width: 28px; height: 28px; border-radius: 7px; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; font-weight: 700; flex-shrink: 0; }
+    .p-name { font-size: 13px; font-weight: 600; }
+    .p-desc { font-size: 11px; color: var(--text-2); margin-top: 1px; }
+    .palette-tip {
+      margin-top: 16px; padding: 10px 12px; border-radius: 8px; background: var(--accent-soft);
+      font-size: 11.5px; color: var(--text-2); line-height: 1.55;
+    }
+
+    /* 中间画布 + 底部日志 */
+    .center-col { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+    .canvas-wrap {
+      flex: 1; position: relative; overflow: hidden;
+      background-color: #f6f8fc;
+      background-image: radial-gradient(#d3dae6 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    svg.edges-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+    svg.edges-layer path { pointer-events: stroke; cursor: pointer; }
+
+    /* 画布节点 */
+    .dag-node {
+      position: absolute; width: 206px; background: var(--surface);
+      border: 1.5px solid var(--border); border-radius: 11px;
+      box-shadow: 0 3px 12px rgba(15, 23, 42, 0.06);
+      cursor: move; user-select: none; z-index: 5; transition: box-shadow 0.15s, border-color 0.15s;
+    }
+    .dag-node.selected { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(22,93,255,0.16); }
+    .dag-node.running { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(22,93,255,0.22); }
+    .dag-node.success { border-color: var(--green); }
+    .dag-node.failed { border-color: var(--red); box-shadow: 0 0 0 3px rgba(245,63,63,0.18); }
+    .dag-node.blocked { border-color: var(--orange); opacity: 0.72; border-style: dashed; }
+
+    .node-head {
+      display: flex; align-items: center; gap: 8px; padding: 9px 11px;
+      border-bottom: 1px solid var(--border); border-radius: 9px 9px 0 0;
+    }
+    .node-type-dot { width: 22px; height: 22px; border-radius: 6px; color: #fff; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .node-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+    .node-body { padding: 8px 11px; font-size: 11.5px; color: var(--text-2); display: flex; justify-content: space-between; align-items: center; }
+    .status-chip { font-size: 10.5px; padding: 2px 7px; border-radius: 99px; font-weight: 600; background: var(--subtle); color: var(--text-2); }
+    .status-chip.running { background: var(--accent-soft); color: var(--accent); }
+    .status-chip.success { background: rgba(0,180,42,0.12); color: #009a29; }
+    .status-chip.failed { background: rgba(245,63,63,0.12); color: var(--red); }
+    .status-chip.blocked { background: rgba(255,125,0,0.12); color: #d25f00; }
+
+    /* 输入输出连接锚点 */
+    .port {
+      position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%;
+      background: #fff; border: 2px solid var(--accent); transform: translateY(-50%);
+      cursor: crosshair; z-index: 8; transition: transform 0.12s;
+    }
+    .port:hover { transform: translateY(-50%) scale(1.25); background: var(--accent); }
+    .port-in { left: -7px; }
+    .port-out { right: -7px; }
+    .port.linking { background: var(--orange); border-color: var(--orange); transform: translateY(-50%) scale(1.3); }
+
+    /* 底部日志面板 */
+    .log-panel {
+      height: 148px; background: #0f172a; color: #cbd5e1; border-top: 1px solid #1e293b;
+      display: flex; flex-direction: column; flex-shrink: 0; z-index: 15;
+    }
+    .log-header {
+      padding: 6px 14px; background: #1e293b; font-size: 12px; font-weight: 600;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .log-body {
+      flex: 1; overflow-y: auto; padding: 8px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.6;
+    }
+
+    /* 右侧属性面板 */
+    .inspector {
+      width: 320px; background: var(--surface); border-left: 1px solid var(--border);
+      padding: 16px 18px; overflow-y: auto; flex-shrink: 0;
+    }
+    .inspector-title { font-size: 14px; font-weight: 700; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
+    .fg { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+    .fg label { font-size: 12px; font-weight: 600; color: var(--text-2); }
+    .fg input, .fg select, .fg textarea {
+      padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px;
+      font-size: 12.5px; font-family: inherit; color: var(--text); background: var(--surface);
+    }
+    .fg textarea { font-family: ui-monospace, monospace; font-size: 11.5px; line-height: 1.5; }
+
+    /* 弹窗 */
+    .modal-bg {
+      position: fixed; inset: 0; background: rgba(15,23,42,0.45);
+      display: none; align-items: center; justify-content: center; z-index: 100;
+    }
+    .modal-bg.open { display: flex; }
+    .modal {
+      width: 480px; background: var(--surface); border-radius: 12px; padding: 20px 22px;
+      box-shadow: 0 16px 40px rgba(0,0,0,0.2);
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <!-- 顶部总任务调度栏 -->
+  <div class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-dot">D</div>
+        <span>数据研发工作台</span>
+      </div>
+      <select class="wf-select">
+        <option>交易域日加工全链路 (wf_trade_daily)</option>
+        <option>用户画像宽表流水线 (wf_user_profile)</option>
+      </select>
+      <div class="cron-pill" onclick="openScheduleModal()">
+        <span>总调度 Cron：</span><span id="cronDisplay">0 0 2 * * ?</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <label class="toggle-label">
+        <input type="checkbox" id="mockFailSwitch" /> 模拟 DQC 强阻断
+      </label>
+      <button class="btn" onclick="resetStatus()">重置状态</button>
+      <button class="btn" onclick="openScheduleModal()">总调度配置</button>
+      <button class="btn btn-primary" onclick="runDag()">▶ 试跑流水线</button>
+    </div>
+  </div>
+
+  <!-- 主体三栏 -->
+  <div class="workspace">
+    <!-- 左侧可拖拽节点库 -->
+    <div class="palette">
+      <div class="palette-title">拖拽节点至画布</div>
+      <div class="palette-item" draggable="true" ondragstart="onPaletteDrag(event, 'INGEST')">
+        <div class="p-icon" style="background:#0fc6c2">采</div>
+        <div><div class="p-name">入仓采集</div><div class="p-desc">外部库 → ODS 高速同步</div></div>
+      </div>
+      <div class="palette-item" draggable="true" ondragstart="onPaletteDrag(event, 'CLEAN')">
+        <div class="p-icon" style="background:#ff7d00">洗</div>
+        <div><div class="p-name">脏数据分流</div><div class="p-desc">清洗过滤 + _dirty 隔离</div></div>
+      </div>
+      <div class="palette-item" draggable="true" ondragstart="onPaletteDrag(event, 'SQL_ETL')">
+        <div class="p-icon" style="background:#165dff">SQL</div>
+        <div><div class="p-name">SQL 加工</div><div class="p-desc">DWD / DWS 分层聚合</div></div>
+      </div>
+      <div class="palette-item" draggable="true" ondragstart="onPaletteDrag(event, 'DQC')">
+        <div class="p-icon" style="background:#f53f3f">质</div>
+        <div><div class="p-name">DQC 质量校验</div><div class="p-desc">强规则异常阻断下游</div></div>
+      </div>
+      <div class="palette-item" draggable="true" ondragstart="onPaletteDrag(event, 'SUB_FLOW')">
+        <div class="p-icon" style="background:#3491fa">子</div>
+        <div><div class="p-name">子工作流</div><div class="p-desc">嵌套复用已有流水线</div></div>
+      </div>
+      <div class="palette-item" draggable="true" ondragstart="onPaletteDrag(event, 'SHARE')">
+        <div class="p-icon" style="background:#722ed1">享</div>
+        <div><div class="p-name">数据共享</div><div class="p-desc">推送至外部业务/OLAP库</div></div>
+      </div>
+
+      <div class="palette-tip">
+        <strong>操作提示：</strong><br/>
+        • 从左侧拖入新节点<br/>
+        • 拖动节点自由排版<br/>
+        • 点右侧圆点 → 点另一节点左侧圆点即可连线<br/>
+        • 点击连线可删除依赖
+      </div>
+    </div>
+
+    <!-- 中间 DAG 画布 + 底部日志 -->
+    <div class="center-col">
+      <div class="canvas-wrap" id="canvas" ondragover="event.preventDefault()" ondrop="onCanvasDrop(event)">
+        <svg class="edges-layer" id="edgesSvg"></svg>
+      </div>
+      <div class="log-panel">
+        <div class="log-header">
+          <span>实时执行日志（Kahn 拓扑分层并发调度）</span>
+          <span style="font-weight:400;opacity:0.7" id="logSummary">就绪 · 6 个节点 / 6 条依赖边</span>
+        </div>
+        <div class="log-body" id="logBody">
+          <div>[INFO] 已加载流水线 wf_trade_daily，点击右上角「▶ 试跑流水线」体验拓扑并发与 DQC 强阻断效果。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右侧属性面板 -->
+    <div class="inspector" id="inspector"></div>
+  </div>
+</div>
+
+<!-- 总任务调度配置弹窗 -->
+<div class="modal-bg" id="scheduleModal">
+  <div class="modal">
+    <div style="font-size:15px;font-weight:700;margin-bottom:14px">总任务调度配置（Quartz 集群就绪）</div>
+    <div class="fg">
+      <label>总调度 Cron 表达式</label>
+      <input id="cronInput" value="0 0 2 * * ?" />
+    </div>
+    <div class="fg">
+      <label>全局失败策略</label>
+      <select>
+        <option>强节点失败阻断下游分支（推荐）</option>
+        <option>任意节点失败立即终止整条流水线</option>
+        <option>失败继续执行无依赖分支并发送告警</option>
+      </select>
+    </div>
+    <div class="fg">
+      <label>失败告警 Webhook（企微 / 钉钉 / 飞书）</label>
+      <input placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
+      <button class="btn" onclick="closeScheduleModal()">取消</button>
+      <button class="btn btn-primary" onclick="saveSchedule()">保存总调度</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  const TYPE_META = {
+    INGEST:   { label: '入仓采集', short: '采', color: '#0fc6c2' },
+    CLEAN:    { label: '脏数据分流', short: '洗', color: '#ff7d00' },
+    SQL_ETL:  { label: 'SQL 加工', short: 'SQL', color: '#165dff' },
+    DQC:      { label: 'DQC 校验', short: '质', color: '#f53f3f' },
+    SUB_FLOW: { label: '子工作流', short: '子', color: '#3491fa' },
+    SHARE:    { label: '数据共享', short: '享', color: '#722ed1' }
+  };
+
+  let nodes = [
+    { id: 'n1', type: 'INGEST',  title: 'MySQL 订单入仓',    x: 40,  y: 70,  status: 'idle', cost: '', cfg: { source: 'ds_biz_mysql.orders', target: 'ods.ods_orders', mode: 'UPSERT (4并发)' } },
+    { id: 'n2', type: 'SUB_FLOW',title: '公共维表子流程',    x: 40,  y: 230, status: 'idle', cost: '', cfg: { subWorkflow: 'wf_dim_store_sync', target: 'dim.dim_store' } },
+    { id: 'n3', type: 'CLEAN',   title: '订单脏数据分流',    x: 310, y: 70,  status: 'idle', cost: '', cfg: { target: 'dwd.dwd_trade_order_detail', dirtyTable: 'ods.ods_orders_dirty', rule: 'pay_amt >= 0 AND order_id IS NOT NULL' } },
+    { id: 'n4', type: 'DQC',     title: 'DWD 强规则校验',    x: 580, y: 70,  status: 'idle', cost: '', cfg: { table: 'dwd.dwd_trade_order_detail', severity: 'BLOCK', rules: 'NOT_NULL(order_id), NON_NEGATIVE(pay_amt)' } },
+    { id: 'n5', type: 'SQL_ETL', title: '交易日汇总 DWS',    x: 580, y: 230, status: 'idle', cost: '', cfg: { target: 'dws.dws_trade_order_1d', sql: 'CREATE OR REPLACE TABLE dws.dws_trade_order_1d AS\nSELECT t.pay_date, s.region_name, SUM(t.pay_amt) AS pay_amount\nFROM dwd.dwd_trade_order_detail t\nLEFT JOIN dim.dim_store s ON t.store_id = s.store_id\nGROUP BY 1, 2' } },
+    { id: 'n6', type: 'SHARE',   title: '推送 CRM 业务库',   x: 850, y: 230, status: 'idle', cost: '', cfg: { source: 'dws.dws_trade_order_1d', target: 'ds_crm_mysql.rpt_region_daily', mode: 'JDBC批量重写 (4并发)' } }
+  ];
+
+  let edges = [
+    { from: 'n1', to: 'n3' },
+    { from: 'n3', to: 'n4' },
+    { from: 'n4', to: 'n5' },
+    { from: 'n2', to: 'n5' },
+    { from: 'n5', to: 'n6' }
+  ];
+
+  let selectedId = 'n4';
+  let linkFromId = null;
+  let draggingNode = null;
+  let dragOffset = { x: 0, y: 0 };
+
+  function render() {
+    const canvas = document.getElementById('canvas');
+    canvas.querySelectorAll('.dag-node').forEach(el => el.remove());
+
+    nodes.forEach(n => {
+      const m = TYPE_META[n.type];
+      const el = document.createElement('div');
+      el.className = `dag-node ${n.status} ${selectedId === n.id ? 'selected' : ''}`;
+      el.style.left = n.x + 'px';
+      el.style.top = n.y + 'px';
+      el.innerHTML = `
+        <div class="port port-in" title="点击完成连线" onclick="onPortIn(event, '${n.id}')"></div>
+        <div class="port port-out ${linkFromId === n.id ? 'linking' : ''}" title="点击发起连线" onclick="onPortOut(event, '${n.id}')"></div>
+        <div class="node-head">
+          <div class="node-type-dot" style="background:${m.color}">${m.short}</div>
+          <div class="node-title">${n.title}</div>
+        </div>
+        <div class="node-body">
+          <span>${m.label}</span>
+          <span class="status-chip ${n.status}">${statusText(n)}</span>
+        </div>
+      `;
+      el.onmousedown = (e) => {
+        if (e.target.classList.contains('port')) return;
+        selectedId = n.id;
+        draggingNode = n;
+        const rect = el.getBoundingClientRect();
+        dragOffset.x = e.clientX - rect.left;
+        dragOffset.y = e.clientY - rect.top;
+        renderInspector();
+        canvas.querySelectorAll('.dag-node').forEach(x => x.classList.remove('selected'));
+        el.classList.add('selected');
+      };
+      canvas.appendChild(el);
+    });
+
+    renderEdges();
+    renderInspector();
+    document.getElementById('logSummary').textContent = `就绪 · ${nodes.length} 个节点 / ${edges.length} 条依赖边`;
+  }
+
+  function statusText(n) {
+    if (n.status === 'running') return '运行中...';
+    if (n.status === 'success') return `成功 ${n.cost}`;
+    if (n.status === 'failed') return '阻断失败';
+    if (n.status === 'blocked') return '上游阻断';
+    return '待运行';
+  }
+
+  function renderEdges() {
+    const svg = document.getElementById('edgesSvg');
+    let html = `<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker></defs>`;
+    edges.forEach((e, idx) => {
+      const a = nodes.find(x => x.id === e.from);
+      const b = nodes.find(x => x.id === e.to);
+      if (!a || !b) return;
+      const x1 = a.x + 206, y1 = a.y + 39;
+      const x2 = b.x, y2 = b.y + 39;
+      const dx = Math.max(50, Math.abs(x2 - x1) * 0.45);
+      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      const color = a.status === 'failed' || b.status === 'blocked' ? '#f53f3f' : (a.status === 'success' ? '#00b42a' : '#94a3b8');
+      html += `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" marker-end="url(#arr)" onclick="removeEdge(${idx})" title="点击删除连线" />`;
+    });
+    svg.innerHTML = html;
+  }
+
+  window.onmousemove = (e) => {
+    if (!draggingNode) return;
+    const rect = document.getElementById('canvas').getBoundingClientRect();
+    draggingNode.x = Math.max(10, e.clientX - rect.left - dragOffset.x);
+    draggingNode.y = Math.max(10, e.clientY - rect.top - dragOffset.y);
+    render();
+  };
+  window.onmouseup = () => { draggingNode = null; };
+
+  function onPortOut(e, id) {
+    e.stopPropagation();
+    linkFromId = linkFromId === id ? null : id;
+    render();
+  }
+  function onPortIn(e, toId) {
+    e.stopPropagation();
+    if (!linkFromId || linkFromId === toId) return;
+    if (!edges.some(x => x.from === linkFromId && x.to === toId)) {
+      edges.push({ from: linkFromId, to: toId });
+      appendLog(`[DAG] 新增依赖边: ${linkFromId} → ${toId}`);
+    }
+    linkFromId = null;
+    render();
+  }
+  function removeEdge(idx) {
+    const e = edges.splice(idx, 1)[0];
+    appendLog(`[DAG] 已移除依赖边: ${e.from} → ${e.to}`);
+    render();
+  }
+
+  function onPaletteDrag(e, type) { e.dataTransfer.setData('nodeType', type); }
+  function onCanvasDrop(e) {
+    const type = e.dataTransfer.getData('nodeType');
+    if (!type || !TYPE_META[type]) return;
+    const rect = document.getElementById('canvas').getBoundingClientRect();
+    const id = 'n' + (Date.now() % 10000);
+    nodes.push({
+      id, type, title: TYPE_META[type].label + '_' + (nodes.length + 1),
+      x: Math.max(20, e.clientX - rect.left - 100),
+      y: Math.max(20, e.clientY - rect.top - 30),
+      status: 'idle', cost: '', cfg: { target: 'ods.new_table' }
+    });
+    selectedId = id;
+    appendLog(`[DAG] 拖入新节点: ${TYPE_META[type].label} (${id})`);
+    render();
+  }
+
+  function renderInspector() {
+    const panel = document.getElementById('inspector');
+    const n = nodes.find(x => x.id === selectedId);
+    if (!n) { panel.innerHTML = '<div style="color:var(--muted);font-size:13px">点击画布节点查看或编辑配置</div>'; return; }
+    const m = TYPE_META[n.type];
+    let extra = '';
+    if (n.type === 'INGEST' || n.type === 'SHARE') {
+      extra = `
+        <div class="fg"><label>源表</label><input value="${n.cfg.source || ''}" oninput="updateCfg('source', this.value)"/></div>
+        <div class="fg"><label>目标表</label><input value="${n.cfg.target || ''}" oninput="updateCfg('target', this.value)"/></div>
+        <div class="fg"><label>同步引擎</label><input value="${n.cfg.mode || 'UPSERT (4并发)'}" oninput="updateCfg('mode', this.value)"/></div>`;
+    } else if (n.type === 'CLEAN') {
+      extra = `
+        <div class="fg"><label>合格数据目标表</label><input value="${n.cfg.target || ''}" oninput="updateCfg('target', this.value)"/></div>
+        <div class="fg"><label>脏数据隔离表（Quarantine）</label><input value="${n.cfg.dirtyTable || ''}" oninput="updateCfg('dirtyTable', this.value)"/></div>
+        <div class="fg"><label>清洗校验表达式</label><textarea rows="3" oninput="updateCfg('rule', this.value)">${n.cfg.rule || ''}</textarea></div>`;
+    } else if (n.type === 'SQL_ETL') {
+      extra = `
+        <div class="fg"><label>产出目标表</label><input value="${n.cfg.target || ''}" oninput="updateCfg('target', this.value)"/></div>
+        <div class="fg"><label>加工 SQL（DuckDB / 外部库）</label><textarea rows="6" oninput="updateCfg('sql', this.value)">${n.cfg.sql || ''}</textarea></div>`;
+    } else if (n.type === 'DQC') {
+      extra = `
+        <div class="fg"><label>校验目标表</label><input value="${n.cfg.table || ''}" oninput="updateCfg('table', this.value)"/></div>
+        <div class="fg"><label>阻断级别</label><select onchange="updateCfg('severity', this.value)"><option ${n.cfg.severity==='BLOCK'?'selected':''}>BLOCK（强阻断下游）</option><option ${n.cfg.severity==='WARN'?'selected':''}>WARN（仅告警）</option></select></div>
+        <div class="fg"><label>挂载规则</label><textarea rows="3" oninput="updateCfg('rules', this.value)">${n.cfg.rules || ''}</textarea></div>`;
+    } else {
+      extra = `<div class="fg"><label>引用子工作流编码</label><input value="${n.cfg.subWorkflow || ''}" oninput="updateCfg('subWorkflow', this.value)"/></div>`;
+    }
+
+    panel.innerHTML = `
+      <div class="inspector-title">
+        <span>节点配置 · ${m.label}</span>
+        <button class="btn btn-danger" style="padding:3px 9px;font-size:11.5px" onclick="deleteSelected()">删除</button>
+      </div>
+      <div class="fg"><label>节点 ID</label><input value="${n.id}" disabled/></div>
+      <div class="fg"><label>节点名称</label><input value="${n.title}" oninput="updateTitle(this.value)"/></div>
+      ${extra}
+    `;
+  }
+
+  function updateTitle(val) { const n = nodes.find(x => x.id === selectedId); if (n) { n.title = val; render(); } }
+  function updateCfg(k, v) { const n = nodes.find(x => x.id === selectedId); if (n) n.cfg[k] = v; }
+  function deleteSelected() {
+    nodes = nodes.filter(x => x.id !== selectedId);
+    edges = edges.filter(e => e.from !== selectedId && e.to !== selectedId);
+    selectedId = nodes[0]?.id || null;
+    render();
+  }
+
+  function appendLog(line, color) {
+    const body = document.getElementById('logBody');
+    const div = document.createElement('div');
+    if (color) div.style.color = color;
+    div.textContent = `[${new Date().toLocaleTimeString()}] ${line}`;
+    body.appendChild(div);
+    body.scrollTop = body.scrollHeight;
+  }
+
+  function resetStatus() {
+    nodes.forEach(n => { n.status = 'idle'; n.cost = ''; });
+    document.getElementById('logBody').innerHTML = '<div>[INFO] 状态已重置。</div>';
+    render();
+  }
+
+  async function runDag() {
+    resetStatus();
+    const mockFail = document.getElementById('mockFailSwitch').checked;
+    appendLog('开始执行总任务 wf_trade_daily（Kahn 拓扑分层调度）...', '#38bdf8');
+
+    const indeg = {};
+    nodes.forEach(n => indeg[n.id] = 0);
+    edges.forEach(e => { if (indeg[e.to] !== undefined) indeg[e.to]++; });
+
+    const remaining = new Set(nodes.map(n => n.id));
+    const failedOrBlocked = new Set();
+    let layerIdx = 1;
+
+    while (remaining.size > 0) {
+      const ready = [...remaining].filter(id => indeg[id] === 0);
+      if (ready.length === 0) { appendLog('[ERROR] 检测到 DAG 环路，终止执行！', '#f87171'); break; }
+
+      appendLog(`--- 拓扑第 ${layerIdx++} 层并行执行: [${ready.map(id => nodes.find(x=>x.id===id).title).join(', ')}] ---`);
+      ready.forEach(id => {
+        const n = nodes.find(x => x.id === id);
+        const parents = edges.filter(e => e.to === id).map(e => e.from);
+        if (parents.some(p => failedOrBlocked.has(p))) {
+          n.status = 'blocked';
+          failedOrBlocked.add(id);
+          appendLog(`[BLOCKED] 节点「${n.title}」因上游失败被自动阻断`, '#fb923c');
+        } else {
+          n.status = 'running';
+        }
+      });
+      render();
+      await new Promise(r => setTimeout(r, 650));
+
+      ready.forEach(id => {
+        const n = nodes.find(x => x.id === id);
+        if (n.status === 'running') {
+          if (mockFail && n.type === 'DQC') {
+            n.status = 'failed';
+            failedOrBlocked.add(id);
+            appendLog(`[FAILED] DQC 强规则未通过：发现 3 条 pay_amt < 0 异常记录，触发下游阻断与告警！`, '#f87171');
+          } else {
+            const ms = 80 + Math.floor(Math.random() * 240);
+            n.status = 'success';
+            n.cost = ms + 'ms';
+            appendLog(`[SUCCESS] 节点「${n.title}」执行完成 (${ms}ms)`, '#4ade80');
+          }
+        }
+        remaining.delete(id);
+        edges.filter(e => e.from === id).forEach(e => indeg[e.to]--);
+      });
+      render();
+    }
+    appendLog(failedOrBlocked.size ? '流水线结束（存在阻断节点，已保护下游数据与 BI 缓存）' : '流水线全部执行成功，已自动更新表/字段血缘并刷新 Hazelcast 缓存！', failedOrBlocked.size ? '#fb923c' : '#38bdf8');
+  }
+
+  function openScheduleModal() { document.getElementById('scheduleModal').classList.add('open'); }
+  function closeScheduleModal() { document.getElementById('scheduleModal').classList.remove('open'); }
+  function saveSchedule() {
+    document.getElementById('cronDisplay').textContent = document.getElementById('cronInput').value;
+    appendLog(`[SCHEDULER] 总任务 Cron 已更新为 ${document.getElementById('cronInput').value}`, '#38bdf8');
+    closeScheduleModal();
+  }
+
+  render();
+</script>
+</body>
+</html>

@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>mini-dmp · 数据集成（采集与共享）交互原型</title>
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --subtle: #f8fafc;
+      --border: #e5e8ef;
+      --text: #1d2129;
+      --text-2: #64748b;
+      --accent: #165dff;
+      --accent-soft: rgba(22, 93, 255, 0.08);
+      --cyan: #0fc6c2;
+      --green: #00b42a;
+      --orange: #ff7d00;
+      --purple: #722ed1;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Inter", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      height: 58px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .topbar-left { display: flex; align-items: baseline; gap: 12px; }
+    .topbar-title { font-size: 16px; font-weight: 700; }
+    .topbar-sub { font-size: 12.5px; color: var(--text-2); }
+    .badge-proto {
+      font-size: 11px; padding: 3px 10px; border-radius: 99px;
+      background: var(--accent-soft); color: var(--accent); font-weight: 600;
+    }
+    .container { max-width: 1280px; margin: 22px auto; padding: 0 24px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 18px; }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px 20px; display: flex; justify-content: space-between; align-items: center;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+    }
+    .kpi-label { font-size: 12.5px; color: var(--text-2); margin-bottom: 4px; }
+    .kpi-val { font-size: 26px; font-weight: 700; }
+    .kpi-dot { width: 38px; height: 38px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 18px 22px; box-shadow: 0 2px 12px rgba(15, 23, 42, 0.04);
+    }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 10px; }
+    .tabs { display: inline-flex; background: var(--subtle); border: 1px solid var(--border); border-radius: 8px; padding: 3px; gap: 4px; }
+    .tab-btn {
+      border: none; background: transparent; padding: 6px 14px; border-radius: 6px;
+      font-size: 13px; color: var(--text-2); cursor: pointer; font-weight: 500;
+    }
+    .tab-btn.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 4px rgba(0,0,0,0.06); }
+
+    .btn {
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      padding: 7px 14px; border-radius: 8px; font-size: 13px; cursor: pointer; font-weight: 500;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn-primary:hover { background: #0e4de0; color: #fff; }
+    .btn-sm { padding: 4px 10px; font-size: 12px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th {
+      text-align: left; padding: 10px 12px; background: var(--subtle);
+      color: var(--text-2); font-weight: 600; border-bottom: 1px solid var(--border);
+    }
+    td { padding: 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    tr:last-child td { border-bottom: none; }
+    .tag {
+      display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
+    }
+    .tag-blue { background: rgba(22,93,255,0.1); color: #165dff; }
+    .tag-cyan { background: rgba(15,198,194,0.12); color: #0a9d9a; }
+    .tag-purple { background: rgba(114,46,209,0.1); color: #722ed1; }
+    .tag-green { background: rgba(0,180,42,0.1); color: #009a29; }
+    .tag-orange { background: rgba(255,125,0,0.12); color: #d25f00; }
+    .flow-pill { display: inline-flex; align-items: center; gap: 6px; font-family: ui-monospace, monospace; font-size: 12px; }
+    .arrow { color: var(--accent); font-weight: 700; }
+
+    /* Drawer / Wizard Modal */
+    .overlay {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45);
+      display: none; justify-content: flex-end; z-index: 100;
+    }
+    .overlay.open { display: flex; }
+    .drawer {
+      width: 780px; max-width: 95vw; height: 100%; background: var(--surface);
+      display: flex; flex-direction: column; box-shadow: -8px 0 32px rgba(0,0,0,0.15);
+    }
+    .drawer-header {
+      padding: 18px 24px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .drawer-body { padding: 20px 24px; overflow-y: auto; flex: 1; }
+    .drawer-footer {
+      padding: 14px 24px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .steps { display: flex; gap: 10px; margin-bottom: 20px; }
+    .step {
+      flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--subtle); font-size: 12.5px; cursor: pointer;
+    }
+    .step.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    .step-num { font-size: 11px; opacity: 0.7; margin-bottom: 2px; }
+
+    .flow-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 16px; border-radius: 10px; background: var(--accent-soft);
+      border: 1px dashed var(--accent); margin-bottom: 18px;
+    }
+    .node-box { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; flex: 1; }
+    .node-label { font-size: 11px; color: var(--text-2); }
+    .node-val { font-size: 13px; font-weight: 600; margin-top: 2px; }
+
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
+    .form-group { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+    .form-group label { font-size: 12.5px; font-weight: 600; color: var(--text); }
+    .form-group input, .form-group select, .form-group textarea {
+      padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px;
+      font-size: 13px; font-family: inherit; background: var(--surface); color: var(--text);
+    }
+    .check-row { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; font-size: 13px; }
+    .dir-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
+    .dir-card {
+      border: 1.5px solid var(--border); border-radius: 10px; padding: 12px; cursor: pointer;
+      transition: all 0.15s;
+    }
+    .dir-card.selected { border-color: var(--accent); background: var(--accent-soft); }
+    .dir-card-title { font-size: 13.5px; font-weight: 700; margin-bottom: 4px; }
+    .dir-card-desc { font-size: 11.5px; color: var(--text-2); line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-left">
+      <span class="topbar-title">数据集成</span>
+      <span class="topbar-sub">统一管理入仓采集、数据共享导出与跨库同步任务</span>
+    </div>
+    <span class="badge-proto">交互原型 · mini-dmp</span>
+  </div>
+
+  <div class="container">
+    <!-- KPI -->
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div><div class="kpi-label">集成任务总数</div><div class="kpi-val">3</div></div>
+        <div class="kpi-dot" style="background:rgba(22,93,255,0.1);color:#165dff">ALL</div>
+      </div>
+      <div class="kpi-card">
+        <div><div class="kpi-label">入仓采集（业务库 → 中台）</div><div class="kpi-val">1</div></div>
+        <div class="kpi-dot" style="background:rgba(15,198,194,0.12);color:#0a9d9a">IN</div>
+      </div>
+      <div class="kpi-card">
+        <div><div class="kpi-label">数据共享（中台 → 外部库）</div><div class="kpi-val">1</div></div>
+        <div class="kpi-dot" style="background:rgba(114,46,209,0.1);color:#722ed1">OUT</div>
+      </div>
+      <div class="kpi-card">
+        <div><div class="kpi-label">近 24h 同步成功率</div><div class="kpi-val" style="color:var(--green)">100%</div></div>
+        <div class="kpi-dot" style="background:rgba(0,180,42,0.1);color:#009a29">OK</div>
+      </div>
+    </div>
+
+    <!-- 任务列表卡片 -->
+    <div class="card">
+      <div class="toolbar">
+        <div class="tabs">
+          <button class="tab-btn active" onclick="filterTasks('ALL', this)">全部任务</button>
+          <button class="tab-btn" onclick="filterTasks('INGEST', this)">入仓采集</button>
+          <button class="tab-btn" onclick="filterTasks('SHARE', this)">数据共享</button>
+          <button class="tab-btn" onclick="filterTasks('TRANSFER', this)">跨库直传</button>
+        </div>
+        <button class="btn btn-primary" onclick="openWizard()">+ 新建集成任务</button>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>任务名称</th>
+            <th>方向</th>
+            <th>数据流向（源 → 目标）</th>
+            <th>模式 / 引擎</th>
+            <th>当前水位线</th>
+            <th>调度周期</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="taskTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 4 步向导配置抽屉 -->
+  <div id="wizardOverlay" class="overlay">
+    <div class="drawer">
+      <div class="drawer-header">
+        <div>
+          <div style="font-size:16px;font-weight:700">新建数据集成任务</div>
+          <div style="font-size:12px;color:var(--text-2);margin-top:2px">支持入仓采集与数据共享回流，自动对接 Quartz 调度与血缘追踪</div>
+        </div>
+        <button class="btn btn-sm" onclick="closeWizard()">关闭</button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="steps">
+          <div class="step active" id="stepNav1" onclick="goStep(1)"><div class="step-num">STEP 1</div>源与目标配置</div>
+          <div class="step" id="stepNav2" onclick="goStep(2)"><div class="step-num">STEP 2</div>字段映射与脱敏</div>
+          <div class="step" id="stepNav3" onclick="goStep(3)"><div class="step-num">STEP 3</div>同步策略与水位线</div>
+          <div class="step" id="stepNav4" onclick="goStep(4)"><div class="step-num">STEP 4</div>调度与治理联动</div>
+        </div>
+
+        <!-- 实时流向预览条 -->
+        <div class="flow-banner">
+          <div class="node-box">
+            <div class="node-label">源端（Source）</div>
+            <div class="node-val" id="previewSource">ds_biz_mysql · orders</div>
+          </div>
+          <div style="color:var(--accent);font-weight:700;font-size:12px">── <span id="previewDir">入仓采集</span> ──▶</div>
+          <div class="node-box">
+            <div class="node-label">目标端（Target）</div>
+            <div class="node-val" id="previewTarget">ds_local_duckdb · ods.ods_orders</div>
+          </div>
+        </div>
+
+        <!-- Step 1 -->
+        <div id="stepPanel1">
+          <div class="dir-cards">
+            <div class="dir-card selected" id="dir-INGEST" onclick="selectDir('INGEST')">
+              <div class="dir-card-title">入仓采集 (INGEST)</div>
+              <div class="dir-card-desc">外部业务库抽取至中台 DuckDB ODS/DWD</div>
+            </div>
+            <div class="dir-card" id="dir-SHARE" onclick="selectDir('SHARE')">
+              <div class="dir-card-title">数据共享 (SHARE)</div>
+              <div class="dir-card-desc">中台 DWS/ADS 成果表推送至外部业务库/分析库</div>
+            </div>
+            <div class="dir-card" id="dir-TRANSFER" onclick="selectDir('TRANSFER')">
+              <div class="dir-card-title">跨库直传 (TRANSFER)</div>
+              <div class="dir-card-desc">任意外部数据源 A 直接同步至外部数据源 B</div>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label>任务名称</label>
+            <input id="fTaskName" value="sync_orders_to_ods" />
+          </div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>源数据源</label>
+              <select id="fSrcDs" onchange="updatePreview()">
+                <option value="ds_biz_mysql">ds_biz_mysql（业务主库 MySQL）</option>
+                <option value="ds_local_duckdb">ds_local_duckdb（本地 DuckDB 数仓）</option>
+                <option value="ds_erp_pg">ds_erp_pg（ERP PostgreSQL）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>源表（自动联动读取）</label>
+              <select id="fSrcTable" onchange="updatePreview()">
+                <option value="orders">orders（业务订单表）</option>
+                <option value="dws.dws_trade_order_1d">dws.dws_trade_order_1d（交易日汇总宽表）</option>
+                <option value="dwd.dwd_trade_order_detail">dwd.dwd_trade_order_detail（订单明细）</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>目标数据源</label>
+              <select id="fTgtDs" onchange="updatePreview()">
+                <option value="ds_local_duckdb">ds_local_duckdb（本地 DuckDB 数仓）</option>
+                <option value="ds_crm_mysql">ds_crm_mysql（外部 CRM 库 · 数据共享）</option>
+                <option value="ds_bi_starrocks">ds_bi_starrocks（外部 StarRocks OLAP）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>目标表名</label>
+              <input id="fTgtTable" value="ods.ods_orders" oninput="updatePreview()" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label>源端过滤条件（可选 WHERE 子句）</label>
+            <input id="fWhere" placeholder="例如：order_status IN ('PAID', 'COMPLETED') AND is_deleted = 0" />
+          </div>
+        </div>
+
+        <!-- Step 2 -->
+        <div id="stepPanel2" style="display:none">
+          <div style="font-size:12.5px;color:var(--text-2);margin-bottom:10px">
+            勾选需要同步的字段，可配置目标列名重命名或共享脱敏函数（例如对外共享时对手机号脱敏）：
+          </div>
+          <table>
+            <thead>
+              <tr><th style="width:45px">同步</th><th>源字段</th><th>目标字段名</th><th>类型</th><th>清洗 / 脱敏表达式</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><input type="checkbox" checked /></td><td>order_id</td><td><input value="order_id" style="width:120px" /></td><td>VARCHAR</td><td><input value="" placeholder="原样输出" style="width:160px" /></td></tr>
+              <tr><td><input type="checkbox" checked /></td><td>user_phone</td><td><input value="user_phone" style="width:120px" /></td><td>VARCHAR</td><td><input value="MASK_PHONE(user_phone)" style="width:160px" /></td></tr>
+              <tr><td><input type="checkbox" checked /></td><td>pay_amt</td><td><input value="pay_amount" style="width:120px" /></td><td>DOUBLE</td><td><input value="" placeholder="原样输出" style="width:160px" /></td></tr>
+              <tr><td><input type="checkbox" checked /></td><td>updated_at</td><td><input value="updated_at" style="width:120px" /></td><td>TIMESTAMP</td><td><input value="" placeholder="原样输出" style="width:160px" /></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Step 3 -->
+        <div id="stepPanel3" style="display:none">
+          <div class="form-grid">
+            <div class="form-group">
+              <label>写入与同步模式</label>
+              <select id="fSyncMode" onchange="toggleIncFields()">
+                <option value="UPSERT">增量主键合并（UPSERT · 推荐）</option>
+                <option value="INCREMENTAL">增量追加（INCREMENTAL）</option>
+                <option value="FULL">全量覆盖（OVERWRITE）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>执行引擎</label>
+              <select id="fEngine">
+                <option value="JDBC">通用 JDBC 分批流式（适用全数据源与双向共享）</option>
+                <option value="ATTACH">DuckDB ATTACH 直连（PG/MySQL 高速入仓）</option>
+              </select>
+            </div>
+          </div>
+          <div id="incBlock" class="form-grid">
+            <div class="form-group">
+              <label>增量水位线字段</label>
+              <input value="updated_at" />
+            </div>
+            <div class="form-group">
+              <label>去重主键列（UPSERT 必填）</label>
+              <input value="order_id" />
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>起始水位线（首次运行后自动推进）</label>
+              <input value="2026-11-01 00:00:00" />
+            </div>
+            <div class="form-group">
+              <label>每批提交行数（Batch Size）</label>
+              <input type="number" value="2000" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 4 -->
+        <div id="stepPanel4" style="display:none">
+          <div class="form-group">
+            <label>定时调度（自动注册到任务调度中心 Quartz）</label>
+            <select id="fCron">
+              <option value="0 0 2 * * ?">每天凌晨 02:00（0 0 2 * * ?）</option>
+              <option value="0 0 * * * ?">每小时整点（0 0 * * * ?）</option>
+              <option value="0 */15 * * * ?">每 15 分钟（0 */15 * * * ?）</option>
+              <option value="">仅手动触发（不开启定时）</option>
+            </select>
+          </div>
+          <div style="font-size:12.5px;font-weight:600;margin:14px 0 8px">自动化治理联动</div>
+          <label class="check-row"><input type="checkbox" checked /> 同步完成后自动登记表级与字段级血缘（写入 dmp_lineage_edge）</label>
+          <label class="check-row"><input type="checkbox" checked /> 同步完成后自动刷新目标数据源元数据目录（dmp_table_asset）</label>
+          <label class="check-row"><input type="checkbox" /> 同步完成后自动触发目标表 DQC 数据质量规则校验</label>
+        </div>
+      </div>
+
+      <div class="drawer-footer">
+        <button class="btn" id="prevBtn" onclick="goStep(currentStep - 1)" style="visibility:hidden">上一步</button>
+        <div style="display:flex;gap:10px">
+          <button class="btn" id="nextBtn" onclick="goStep(currentStep + 1)">下一步</button>
+          <button class="btn btn-primary" id="saveBtn" style="display:none" onclick="saveDemoTask()">保存集成任务</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const demoTasks = [
+      { name: 'ingest_mysql_orders', dir: 'INGEST', src: 'ds_biz_mysql.orders', tgt: 'ds_local_duckdb.ods.ods_orders', mode: 'UPSERT / JDBC', watermark: '2026-12-04 23:55:00', cron: '0 0 * * * ?' },
+      { name: 'share_dws_trade_to_crm', dir: 'SHARE', src: 'ds_local_duckdb.dws.dws_trade_order_1d', tgt: 'ds_crm_mysql.rpt_region_daily', mode: 'OVERWRITE / JDBC', watermark: '全量快照', cron: '0 30 2 * * ?' },
+      { name: 'transfer_erp_sku_to_ck', dir: 'TRANSFER', src: 'ds_erp_pg.dim_sku', tgt: 'ds_bi_starrocks.dim_sku', mode: 'UPSERT / JDBC', watermark: '2026-12-04 02:00:00', cron: '0 0 3 * * ?' }
+    ];
+    let currentFilter = 'ALL';
+    let currentStep = 1;
+    let currentDir = 'INGEST';
+
+    function dirTag(d) {
+      if (d === 'INGEST') return '<span class="tag tag-cyan">入仓采集</span>';
+      if (d === 'SHARE') return '<span class="tag tag-purple">数据共享</span>';
+      return '<span class="tag tag-blue">跨库直传</span>';
+    }
+
+    function renderTable() {
+      const list = currentFilter === 'ALL' ? demoTasks : demoTasks.filter(t => t.dir === currentFilter);
+      document.getElementById('taskTableBody').innerHTML = list.map(t => `
+        <tr>
+          <td><strong>${t.name}</strong></td>
+          <td>${dirTag(t.dir)}</td>
+          <td><span class="flow-pill">${t.src} <span class="arrow">→</span> ${t.tgt}</span></td>
+          <td><span class="tag tag-orange">${t.mode}</span></td>
+          <td style="font-family:monospace;font-size:12px">${t.watermark}</td>
+          <td style="font-family:monospace;font-size:12px">${t.cron || '手动'}</td>
+          <td>
+            <button class="btn btn-sm btn-primary" onclick="alert('模拟立即执行：' + '${t.name}')">运行</button>
+            <button class="btn btn-sm" onclick="openWizard()">配置</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function filterTasks(dir, el) {
+      currentFilter = dir;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      el.classList.add('active');
+      renderTable();
+    }
+
+    function openWizard() {
+      document.getElementById('wizardOverlay').classList.add('open');
+      goStep(1);
+    }
+
+    function closeWizard() {
+      document.getElementById('wizardOverlay').classList.remove('open');
+    }
+
+    function selectDir(dir) {
+      currentDir = dir;
+      ['INGEST', 'SHARE', 'TRANSFER'].forEach(d => {
+        document.getElementById('dir-' + d).classList.toggle('selected', d === dir);
+      });
+      const label = dir === 'INGEST' ? '入仓采集' : dir === 'SHARE' ? '数据共享' : '跨库直传';
+      document.getElementById('previewDir').textContent = label;
+      if (dir === 'SHARE') {
+        document.getElementById('fSrcDs').value = 'ds_local_duckdb';
+        document.getElementById('fSrcTable').value = 'dws.dws_trade_order_1d';
+        document.getElementById('fTgtDs').value = 'ds_crm_mysql';
+        document.getElementById('fTgtTable').value = 'rpt_region_daily';
+        document.getElementById('fTaskName').value = 'share_trade_to_crm';
+      } else if (dir === 'INGEST') {
+        document.getElementById('fSrcDs').value = 'ds_biz_mysql';
+        document.getElementById('fSrcTable').value = 'orders';
+        document.getElementById('fTgtDs').value = 'ds_local_duckdb';
+        document.getElementById('fTgtTable').value = 'ods.ods_orders';
+        document.getElementById('fTaskName').value = 'ingest_orders_to_ods';
+      }
+      updatePreview();
+    }
+
+    function updatePreview() {
+      document.getElementById('previewSource').textContent =
+        document.getElementById('fSrcDs').value + ' · ' + document.getElementById('fSrcTable').value;
+      document.getElementById('previewTarget').textContent =
+        document.getElementById('fTgtDs').value + ' · ' + document.getElementById('fTgtTable').value;
+    }
+
+    function toggleIncFields() {
+      const m = document.getElementById('fSyncMode').value;
+      document.getElementById('incBlock').style.display = m === 'FULL' ? 'none' : 'grid';
+    }
+
+    function goStep(n) {
+      if (n < 1 || n > 4) return;
+      currentStep = n;
+      for (let i = 1; i <= 4; i++) {
+        document.getElementById('stepNav' + i).classList.toggle('active', i === n);
+        document.getElementById('stepPanel' + i).style.display = i === n ? 'block' : 'none';
+      }
+      document.getElementById('prevBtn').style.visibility = n === 1 ? 'hidden' : 'visible';
+      document.getElementById('nextBtn').style.display = n === 4 ? 'none' : 'inline-block';
+      document.getElementById('saveBtn').style.display = n === 4 ? 'inline-block' : 'none';
+    }
+
+    function saveDemoTask() {
+      demoTasks.unshift({
+        name: document.getElementById('fTaskName').value,
+        dir: currentDir,
+        src: document.getElementById('fSrcDs').value + '.' + document.getElementById('fSrcTable').value,
+        tgt: document.getElementById('fTgtDs').value + '.' + document.getElementById('fTgtTable').value,
+        mode: document.getElementById('fSyncMode').value + ' / ' + document.getElementById('fEngine').value,
+        watermark: '待首次运行',
+        cron: document.getElementById('fCron').value
+      });
+      renderTable();
+      closeWizard();
+    }
+
+    renderTable();
+    updatePreview();
+  </script>
+</body>
+</html>

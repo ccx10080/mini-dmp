@@ -1,0 +1,70 @@
+server:
+  port: 8090
+
+spring:
+  application:
+    name: mini-dmp
+
+  # 1. 元数据库（默认嵌入式 H2，零部署；后续可无缝切换为 PostgreSQL / MySQL）
+  datasource:
+    url: jdbc:h2:file:./data/dmp_meta;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+
+  # 首次启动自动执行 15 张元数据表 DDL 及示例种子数据
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:db/schema-h2.sql
+      data-locations: classpath:db/data-init.sql
+
+  # 2. Quartz 调度器（默认复用 H2；切换外部共享库后将 isClustered 改为 true 即可开启分布式调度）
+  quartz:
+    job-store-type: jdbc
+    jdbc:
+      initialize-schema: always
+    properties:
+      org:
+        quartz:
+          scheduler:
+            instanceName: MiniDmpScheduler
+            instanceId: AUTO
+          jobStore:
+            class: org.springframework.scheduling.quartz.LocalDataSourceJobStore
+            driverDelegateClass: org.quartz.impl.jdbcjobstore.StdJDBCDelegate
+            tablePrefix: QRTZ_
+            isClustered: false
+            clusterCheckinInterval: 15000
+          threadPool:
+            threadCount: 8
+
+# 3. mini-dmp 自定义配置
+mini-dmp:
+  # 默认内置 DuckDB 数仓文件路径（改为 :memory: 可启用无状态内存模式直读 Parquet）
+  duckdb:
+    db-path: ./data/dmp_dw.duckdb
+    init-sample-sql: ./scripts/init-sample-dw.sql
+    auto-init-sample: true
+
+  # 嵌入式 Hazelcast 配置（缓存 + Jet 引擎）
+  hazelcast:
+    cluster-name: mini-dmp-cluster
+    cache-ttl-seconds: 300
+    jet-enabled: true
+    # 单机模式关闭组播发现，避免局域网误组网；多节点集群时改为 TCP/K8s 发现
+    multicast-enabled: false
+
+  # 语义模型与指标 YAML 扫描路径
+  semantic:
+    model-location: classpath:semantic/models/*.yaml
+    metric-location: classpath:semantic/metrics/*.yaml
+
+  # 数据源密码 AES-GCM 加密密钥（生产环境建议通过环境变量 MINI_DMP_CRYPTO_SECRET 注入）
+  security:
+    crypto-secret: ${MINI_DMP_CRYPTO_SECRET:mini-dmp-dev-secret-key-2026!!}

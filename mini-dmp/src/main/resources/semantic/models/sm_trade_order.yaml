@@ -1,0 +1,39 @@
+version: "1.0"
+kind: SemanticModel
+metadata:
+  code: sm_trade_order
+  name: 交易订单语义模型
+  domain: trade
+  owner: data_team
+
+source:
+  datasource: ds_local_duckdb
+  table: dwd.dwd_trade_order_detail
+  primary_key: order_id
+  default_time_dimension: pay_date
+
+joins:
+  - name: d_store
+    table: dim.dim_store
+    type: LEFT
+    sql_on: "t.store_id = d_store.store_id"
+
+dimensions:
+  - code: pay_date
+    name: 支付日期
+    type: DATE
+    expr: "t.pay_date"
+  - code: region_name
+    name: 大区
+    type: STRING
+    expr: "d_store.region_name"
+  - code: channel
+    name: 下单渠道
+    type: STRING
+    expr: "t.channel_code"
+
+pre_aggregations:
+  - name: dws_trade_order_1d
+    target_table: dws.dws_trade_order_1d
+    dimensions: [pay_date, region_name, channel]
+    metrics: [pay_amount, paid_order_cnt]
