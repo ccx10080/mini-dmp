@@ -128,12 +128,64 @@
           <a-table-column title="读 / 写行数" :width="115">
             <template #cell="{ record }">{{ record.read_rows }} / {{ record.written_rows }}</template>
           </a-table-column>
-          <a-table-column title="新水位线" data-index="new_watermark" :width="135" />
-          <a-table-column title="耗时(ms)" data-index="duration_ms" :width="90" />
-          <a-table-column title="执行说明" data-index="message" />
+          <a-table-column title="脏数据" :width="95">
+            <template #cell="{ record }">
+              <a-tag
+                v-if="Number(record.dirty_rows || 0) > 0"
+                color="orange"
+                bordered
+                style="cursor: pointer"
+                @click="openDirtyDrawer(record)"
+              >
+                {{ record.dirty_rows }} 行
+              </a-tag>
+              <span v-else style="opacity: 0.45">0</span>
+            </template>
+          </a-table-column>
+          <a-table-column title="写入策略" :width="165" ellipsis tooltip>
+            <template #cell="{ record }">
+              <a-tag v-if="record.write_strategy" size="small" color="arcoblue" bordered>{{ record.write_strategy }}</a-tag>
+              <span v-else style="opacity: 0.45">-</span>
+            </template>
+          </a-table-column>
+          <a-table-column title="新水位线" data-index="new_watermark" :width="125" />
+          <a-table-column title="耗时(ms)" data-index="duration_ms" :width="85" />
+          <a-table-column title="执行说明" data-index="message" ellipsis tooltip />
         </template>
       </a-table>
     </div>
+
+    <!-- 脏数据容错审计抽屉 -->
+    <a-drawer
+      v-model:visible="dirtyDrawerVisible"
+      :title="`脏数据容错审计 · ${activeDirtyRun ? activeDirtyRun.task_code : ''}`"
+      :width="820"
+      :footer="false"
+    >
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px">
+        <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+          批次：{{ activeDirtyRun?.run_id || '-' }}（隔离 {{ dirtyRecords.length }} 条样本）
+        </span>
+        <a-button size="mini" :loading="dirtyLoading" @click="activeDirtyRun && openDirtyDrawer(activeDirtyRun)">刷新</a-button>
+      </div>
+      <a-table
+        :data="dirtyRecords"
+        :loading="dirtyLoading"
+        :pagination="{ pageSize: 12 }"
+        size="small"
+        :bordered="{ wrapper: true, cell: false }"
+      >
+        <template #columns>
+          <a-table-column title="行号" data-index="row_index" :width="75" />
+          <a-table-column title="异常原因" data-index="error_reason" :width="260" ellipsis tooltip />
+          <a-table-column title="原始行快照 (JSON)" ellipsis tooltip>
+            <template #cell="{ record }">
+              <code style="font-size: 11.5px">{{ record.row_json }}</code>
+            </template>
+          </a-table-column>
+        </template>
+      </a-table>
+    </a-drawer>
 
     <!-- 4 步向导抽屉 -->
     <a-drawer
@@ -315,6 +367,31 @@
               </a-form-item>
             </a-col>
           </a-row>
+          <a-row :gutter="12">
+            <a-col :span="8">
+              <a-form-item label="脏数据容忍条数（0=遇错即停）">
+                <a-input-number v-model="form.maxDirtyRecords" :min="0" :step="10" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="脏数据比例阈值（%，0=不限）">
+                <a-input-number v-model="form.maxDirtyRatioPct" :min="0" :max="100" :step="1" />
+              </a-form-item>
+            </a-col>
+            <a-col v-if="form.syncMode === 'FULL'" :span="8">
+              <a-form-item label="影子表原子切换（零空表窗口）">
+                <a-switch v-model="form.atomicSwap" />
+              </a-form-item>
+            </a-col>
+            <a-col v-else-if="form.syncMode === 'UPSERT'" :span="8">
+              <a-form-item label="UPSERT 下推策略">
+                <a-select v-model="form.upsertStrategy">
+                  <a-option value="AUTO">原生方言下推（推荐）</a-option>
+                  <a-option value="DELETE_INSERT">先删后插（兼容）</a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+          </a-row>
         </div>
 
         <!-- Step 4 -->
@@ -368,6 +445,10 @@ const runningCode = ref('');
 const drawerVisible = ref(false);
 const isEdit = ref(false);
 const step = ref(1);
+const dirtyDrawerVisible = ref(false);
+const dirtyLoading = ref(false);
+const dirtyRecords = ref<any[]>([]);
+const activeDirtyRun = ref<any>(null);
 
 const form = reactive({
   taskCode: '',
@@ -390,6 +471,10 @@ const form = reactive({
   maxRowsPerSec: 0,
   maxMbPerSec: 0,
   maxSourceConcurrency: 0,
+  maxDirtyRecords: 0,
+  maxDirtyRatioPct: 0,
+  atomicSwap: true,
+  upsertStrategy: 'AUTO',
   cronExpression: '',
   autoLineage: true,
   autoMetadata: true,
@@ -478,6 +563,10 @@ async function openWizard(record: any | null) {
     form.maxRowsPerSec = Number(record.max_rows_per_sec || 0);
     form.maxMbPerSec = Math.round(Number(record.max_bytes_per_sec || 0) / (1024 * 1024));
     form.maxSourceConcurrency = Number(record.max_source_concurrency || 0);
+    form.maxDirtyRecords = Number(record.max_dirty_records || 0);
+    form.maxDirtyRatioPct = Math.round(Number(record.max_dirty_ratio || 0) * 100);
+    form.atomicSwap = record.atomic_swap === undefined ? true : Boolean(record.atomic_swap);
+    form.upsertStrategy = record.upsert_strategy || 'AUTO';
     form.cronExpression = record.cron_expression || '';
     form.autoLineage = Boolean(record.auto_lineage);
     form.autoMetadata = Boolean(record.auto_metadata);
@@ -505,6 +594,10 @@ async function openWizard(record: any | null) {
       maxRowsPerSec: 0,
       maxMbPerSec: 0,
       maxSourceConcurrency: 0,
+      maxDirtyRecords: 0,
+      maxDirtyRatioPct: 0,
+      atomicSwap: true,
+      upsertStrategy: 'AUTO',
       cronExpression: '',
       autoLineage: true,
       autoMetadata: true,
@@ -515,11 +608,30 @@ async function openWizard(record: any | null) {
   await loadSourceTables();
 }
 
+async function openDirtyDrawer(logRow: any) {
+  activeDirtyRun.value = logRow;
+  dirtyDrawerVisible.value = true;
+  dirtyLoading.value = true;
+  try {
+    const res = await dmpApi.listSyncDirtyRecords({
+      taskCode: logRow.task_code,
+      runId: logRow.run_id || undefined,
+      limit: 150,
+    });
+    dirtyRecords.value = res.items || [];
+  } catch (e: any) {
+    Message.error(`加载脏数据审计失败：${e.message}`);
+  } finally {
+    dirtyLoading.value = false;
+  }
+}
+
 async function submitTask() {
   try {
     await dmpApi.saveSyncTask({
       ...form,
       maxBytesPerSec: (form.maxMbPerSec || 0) * 1024 * 1024,
+      maxDirtyRatio: Number(((form.maxDirtyRatioPct || 0) / 100).toFixed(4)),
     });
     Message.success('数据集成任务已保存');
     drawerVisible.value = false;
@@ -533,7 +645,9 @@ async function runTask(code: string) {
   runningCode.value = code;
   try {
     const res = await dmpApi.runSyncTask(code);
-    Message.success(`执行成功：读取 ${res.readRows} 行，写入 ${res.writtenRows} 行 (${res.durationMs}ms)`);
+    const dirtyTip = res.dirtyRows > 0 ? `，隔离脏数据 ${res.dirtyRows} 行` : '';
+    const strategyTip = res.writeStrategy ? ` [${res.writeStrategy}]` : '';
+    Message.success(`执行成功${strategyTip}：读 ${res.readRows} / 写 ${res.writtenRows}${dirtyTip} (${res.durationMs}ms)`);
     await loadAll();
   } catch (e: any) {
     Message.error(e.message);

@@ -237,6 +237,14 @@ export const dmpApi = {
   deleteSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}`, { method: 'DELETE' }),
   runSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}/run`, { method: 'POST' }),
   listSyncLogs: () => apiRequest<{ items: any[] }>('/api/v1/integration/logs'),
+  listSyncDirtyRecords: (params?: { taskCode?: string; runId?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.taskCode) qs.set('taskCode', params.taskCode);
+    if (params?.runId) qs.set('runId', params.runId);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const s = qs.toString();
+    return apiRequest<{ items: any[] }>(`/api/v1/integration/dirty-records${s ? `?${s}` : ''}`);
+  },
   introspectTables: (dsCode: string) =>
     apiRequest<{ items: string[] }>(`/api/v1/integration/introspect/tables?datasourceCode=${encodeURIComponent(dsCode)}`),
   introspectColumns: (dsCode: string, tableName: string) =>

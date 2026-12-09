@@ -48,6 +48,13 @@ public class DataIntegrationController {
         return ok(Map.of("items", service.listLogs(taskCode, limit)));
     }
 
+    @GetMapping("/dirty-records")
+    public Map<String, Object> listDirtyRecords(@RequestParam(required = false) String taskCode,
+                                                @RequestParam(required = false) String runId,
+                                                @RequestParam(defaultValue = "100") int limit) {
+        return ok(Map.of("items", service.listDirtyRecords(taskCode, runId, limit)));
+    }
+
     @GetMapping("/introspect/tables")
     public Map<String, Object> introspectTables(@RequestParam String datasourceCode) {
         return ok(Map.of("items", service.listSourceTables(datasourceCode)));

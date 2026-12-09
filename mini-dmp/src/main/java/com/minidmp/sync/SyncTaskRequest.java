@@ -47,6 +47,10 @@ public class SyncTaskRequest {
     private Long maxRowsPerSec = 0L;
     private Long maxBytesPerSec = 0L;
     private Integer maxSourceConcurrency = 0;
+    private Integer maxDirtyRecords = 0;
+    private Double maxDirtyRatio = 0.0;
+    private Boolean atomicSwap = true;
+    private String upsertStrategy = "AUTO";
     private String cronExpression;
     private Boolean autoLineage = true;
     private Boolean autoMetadata = true;
@@ -111,6 +115,18 @@ public class SyncTaskRequest {
 
     public Integer getMaxSourceConcurrency() { return maxSourceConcurrency; }
     public void setMaxSourceConcurrency(Integer maxSourceConcurrency) { this.maxSourceConcurrency = maxSourceConcurrency; }
+
+    public Integer getMaxDirtyRecords() { return maxDirtyRecords; }
+    public void setMaxDirtyRecords(Integer maxDirtyRecords) { this.maxDirtyRecords = maxDirtyRecords; }
+
+    public Double getMaxDirtyRatio() { return maxDirtyRatio; }
+    public void setMaxDirtyRatio(Double maxDirtyRatio) { this.maxDirtyRatio = maxDirtyRatio; }
+
+    public Boolean getAtomicSwap() { return atomicSwap; }
+    public void setAtomicSwap(Boolean atomicSwap) { this.atomicSwap = atomicSwap; }
+
+    public String getUpsertStrategy() { return upsertStrategy; }
+    public void setUpsertStrategy(String upsertStrategy) { this.upsertStrategy = upsertStrategy; }
 
     public String getCronExpression() { return cronExpression; }
     public void setCronExpression(String cronExpression) { this.cronExpression = cronExpression; }
