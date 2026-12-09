@@ -1,5 +1,6 @@
 package com.minidmp.cluster;
 
+import com.minidmp.common.DmpExecutorPools;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
@@ -18,6 +19,11 @@ public class ClusterController {
     @GetMapping("/overview")
     public Map<String, Object> overview() {
         return ok(monitorService.getClusterOverview());
+    }
+
+    @GetMapping("/executors")
+    public Map<String, Object> executors() {
+        return ok(DmpExecutorPools.getPoolStats());
     }
 
     @PutMapping("/thresholds")

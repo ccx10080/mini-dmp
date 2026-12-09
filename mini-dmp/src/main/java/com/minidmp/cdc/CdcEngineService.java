@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.minidmp.cdc.MySqlBinlogProtocolClient.BinlogPollResult;
 import com.minidmp.cdc.MySqlBinlogProtocolClient.BinlogPosition;
 import com.minidmp.cdc.PgLogicalReplicationClient.PgPollResult;
+import com.minidmp.common.DmpExecutorPools;
+import com.minidmp.common.SqlIdentifierValidator;
 import com.minidmp.config.DuckDbConfig;
 import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.model.DatasourceConfig;
@@ -35,8 +37,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,8 +62,6 @@ public class CdcEngineService {
     private static final Pattern INSERT_PATTERN = Pattern.compile("(?i)insert\\s+into\\s+[^\\(]+\\(([^)]+)\\)\\s*values\\s*\\((.+)\\)");
     private static final Pattern UPDATE_SET_PATTERN = Pattern.compile("(?i)set\\s+(.+?)\\s+where\\s+(.+)");
     private static final Pattern WHERE_KV_PATTERN = Pattern.compile("(?i)\"?([A-Za-z0-9_]+)\"?\\s*=\\s*('([^']*)'|([0-9.\\-]+))");
-    private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
-    private static final Pattern SAFE_TABLE = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?$");
     private static final long ALERT_COOLDOWN_MS = 5 * 60 * 1000L;
 
     private final JdbcTemplate metaJdbc;
@@ -75,8 +73,6 @@ public class CdcEngineService {
 
     private final MySqlBinlogProtocolClient mysqlBinlogClient = new MySqlBinlogProtocolClient();
     private final PgLogicalReplicationClient pgLogicalClient = new PgLogicalReplicationClient();
-
-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(4);
     private final Map<String, ScheduledFuture<?>> activeJobs = new ConcurrentHashMap<>();
     private final Map<String, ReentrantLock> streamLocks = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> simSeq = new ConcurrentHashMap<>();
@@ -214,7 +210,6 @@ public class CdcEngineService {
     public void shutdown() {
         activeJobs.values().forEach(f -> f.cancel(true));
         activeJobs.clear();
-        scheduler.shutdownNow();
     }
 
     public List<Map<String, Object>> listStreams() {
@@ -264,23 +259,17 @@ public class CdcEngineService {
         if (code.isBlank() || name.isBlank() || table.isBlank() || targetTable.isBlank()) {
             throw new IllegalArgumentException("streamCode、streamName、sourceTable 与 targetTable 不能为空");
         }
-        if (!schema.isBlank() && !SAFE_IDENT.matcher(schema).matches()) {
-            throw new IllegalArgumentException("非法的 sourceSchema 标识符: " + schema);
+        if (!schema.isBlank()) {
+            SqlIdentifierValidator.requireSafeIdentifier(schema, "sourceSchema");
         }
-        if (!SAFE_IDENT.matcher(table).matches()) {
-            throw new IllegalArgumentException("非法的 sourceTable 标识符: " + table);
+        SqlIdentifierValidator.requireSafeIdentifier(table, "sourceTable");
+        SqlIdentifierValidator.requireSafeIdentifier(pkCol, "primaryKeyCol");
+        SqlIdentifierValidator.requireSafeTableName(targetTable, "targetTable");
+        if (!slotName.isBlank()) {
+            SqlIdentifierValidator.requireSafeIdentifier(slotName, "slotName");
         }
-        if (!SAFE_IDENT.matcher(pkCol).matches()) {
-            throw new IllegalArgumentException("非法的 primaryKeyCol 标识符: " + pkCol);
-        }
-        if (!SAFE_TABLE.matcher(targetTable).matches()) {
-            throw new IllegalArgumentException("非法的 targetTable 标识符: " + targetTable);
-        }
-        if (!slotName.isBlank() && !SAFE_IDENT.matcher(slotName).matches()) {
-            throw new IllegalArgumentException("非法的 slotName 标识符: " + slotName);
-        }
-        if (!pubName.isBlank() && !SAFE_IDENT.matcher(pubName).matches()) {
-            throw new IllegalArgumentException("非法的 publicationName 标识符: " + pubName);
+        if (!pubName.isBlank()) {
+            SqlIdentifierValidator.requireSafeIdentifier(pubName, "publicationName");
         }
 
         mysqlColumnCache.remove(code);
@@ -333,15 +322,16 @@ public class CdcEngineService {
         metaJdbc.update("UPDATE dmp_cdc_stream SET status = 'RUNNING', last_message = ?, updated_at = CURRENT_TIMESTAMP WHERE stream_code = ?",
                 "实时日志捕获运行中 (" + envSnapshot + ")", streamCode);
 
-        ScheduledFuture<?> future = scheduler.scheduleWithFixedDelay(() -> {
+        ScheduledFuture<?> future = DmpExecutorPools.cdcScheduler().scheduleWithFixedDelay(() -> {
             try {
                 EnvironmentContext.setEnv(envSnapshot);
                 pollOnce(streamCode);
             } catch (Exception e) {
-                log.warn("CDC stream {} poll error: {}", streamCode, e.getMessage());
+                String safeErr = SqlIdentifierValidator.redactCredentials(e.getMessage());
+                log.warn("CDC stream {} poll error: {}", streamCode, safeErr);
                 metaJdbc.update("UPDATE dmp_cdc_stream SET last_message = ?, updated_at = CURRENT_TIMESTAMP WHERE stream_code = ?",
-                        "捕获异常: " + truncate(e.getMessage(), 460), streamCode);
-                notifyFailureThrottled(streamCode, e.getMessage());
+                        "捕获异常: " + truncate(safeErr, 460), streamCode);
+                notifyFailureThrottled(streamCode, safeErr);
             } finally {
                 EnvironmentContext.clear();
             }
@@ -568,10 +558,11 @@ public class CdcEngineService {
             log.info("CDC initial snapshot completed for {}: {} rows, anchored at {}", streamCode, totalRows, anchorOffset);
             return new SnapshotResult(totalRows, anchorOffset);
         } catch (Exception e) {
+            String safeErr = SqlIdentifierValidator.redactCredentials(e.getMessage());
             metaJdbc.update(
                     "UPDATE dmp_cdc_stream SET snapshot_status='FAILED', last_message=?, updated_at=CURRENT_TIMESTAMP WHERE stream_code=?",
-                    truncate("首次全量快照失败: " + e.getMessage(), 500), streamCode);
-            throw new IllegalStateException("CDC 首次全量快照失败: " + e.getMessage(), e);
+                    truncate("首次全量快照失败: " + safeErr, 500), streamCode);
+            throw new IllegalStateException("CDC 首次全量快照失败: " + safeErr, e);
         }
     }
 
@@ -992,10 +983,8 @@ public class CdcEngineService {
      * 将 CDC 变更事件实时幂等写入本地 DuckDB ODS 镜像表（自动建表 + 增量加列演进 + ON CONFLICT DO UPDATE + DELETE）。
      */
     private void applyEventsToDuckDb(String targetTable, String pkCol, List<CdcEvent> events) {
-        String pkLower = pkCol.toLowerCase();
-        if (!SAFE_TABLE.matcher(targetTable).matches() || !SAFE_IDENT.matcher(pkLower).matches()) {
-            throw new IllegalArgumentException("非法的目标表或主键标识符: " + targetTable + " / " + pkCol);
-        }
+        String pkLower = SqlIdentifierValidator.requireSafeIdentifier(pkCol.toLowerCase(), "primaryKeyCol");
+        SqlIdentifierValidator.requireSafeTableName(targetTable, "targetTable");
         Map<String, Object> sampleRow = events.stream()
                 .filter(e -> !"DELETE".equals(e.opType()) && !e.row().isEmpty())
                 .map(CdcEvent::row)
@@ -1013,9 +1002,7 @@ public class CdcEngineService {
                     List<String> cols = new ArrayList<>(sampleRow.keySet());
                     List<String> defs = new ArrayList<>();
                     for (String c : cols) {
-                        if (!SAFE_IDENT.matcher(c).matches()) {
-                            throw new IllegalArgumentException("非法的列名标识符: " + c);
-                        }
+                        SqlIdentifierValidator.requireSafeIdentifier(c, "column");
                         String def = c + " " + inferSqlType(sampleRow.get(c));
                         if (c.equalsIgnoreCase(pkLower)) def += " PRIMARY KEY";
                         defs.add(def);
@@ -1034,10 +1021,7 @@ public class CdcEngineService {
                         for (CdcEvent ev : events) {
                             if ("DELETE".equals(ev.opType())) continue;
                             for (Map.Entry<String, Object> entry : ev.row().entrySet()) {
-                                String cLower = entry.getKey().toLowerCase();
-                                if (!SAFE_IDENT.matcher(cLower).matches()) {
-                                    throw new IllegalArgumentException("非法的列名标识符: " + cLower);
-                                }
+                                String cLower = SqlIdentifierValidator.requireSafeIdentifier(entry.getKey().toLowerCase(), "column");
                                 if (!existingCols.contains(cLower)) {
                                     stmt.execute("ALTER TABLE " + targetTable + " ADD COLUMN " + cLower + " " + inferSqlType(entry.getValue()));
                                     existingCols.add(cLower);
@@ -1062,9 +1046,7 @@ public class CdcEngineService {
                     } else {
                         List<String> cols = new ArrayList<>(ev.row().keySet());
                         for (String c : cols) {
-                            if (!SAFE_IDENT.matcher(c).matches()) {
-                                throw new IllegalArgumentException("非法的列名标识符: " + c);
-                            }
+                            SqlIdentifierValidator.requireSafeIdentifier(c, "column");
                         }
                         String placeholders = String.join(", ", cols.stream().map(c -> "?").toList());
                         List<String> nonPk = cols.stream().filter(c -> !c.equalsIgnoreCase(pkLower)).toList();
@@ -1108,11 +1090,12 @@ public class CdcEngineService {
         }
         lastAlertSentAt.put(streamCode, now);
         try {
+            String safeErr = SqlIdentifierValidator.redactCredentials(errMsg);
             alertNotificationService.notifyFailure(
                     "CDC",
                     streamCode,
                     "实时 CDC 通道异常: " + streamCode,
-                    "CDC 日志捕获发生异常，请检查源库日志位点或复制权限：\n" + truncate(errMsg, 400));
+                    "CDC 日志捕获发生异常，请检查源库日志位点或复制权限：\n" + truncate(safeErr, 400));
         } catch (Exception ignored) {
         }
     }

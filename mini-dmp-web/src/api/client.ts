@@ -47,7 +47,9 @@ export async function apiRequest<T = any>(
   }
 
   if (!resp.ok || (json.code && json.code !== 'OK')) {
-    throw new Error(json.message || json.error || `请求失败 (${resp.status})`);
+    const baseMsg = json.message || json.error || `请求失败 (${resp.status})`;
+    const traceSuffix = json.trace_id ? ` [${json.trace_id}]` : '';
+    throw new Error(`${baseMsg}${traceSuffix}`);
   }
   return json.data as T;
 }
@@ -62,7 +64,8 @@ export const dmpApi = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
-  deleteDatasource: (code: string) => apiRequest(`/api/v1/datasources/${code}`, { method: 'DELETE' }),
+  deleteDatasource: (code: string) =>
+    apiRequest(`/api/v1/datasources/${encodeURIComponent(code)}`, { method: 'DELETE' }),
   getDatasourceReferences: (code: string) =>
     apiRequest<{ count: number; items: any[] }>(`/api/v1/datasources/${encodeURIComponent(code)}/references`),
   probeAllDatasources: () => apiRequest<any>('/api/v1/datasources/probe-all', { method: 'POST' }),
@@ -106,16 +109,24 @@ export const dmpApi = {
     } finally {
       window.clearTimeout(timer);
     }
-    const json = await resp.json();
+    const text = await resp.text();
+    let json: any;
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      throw new Error(`驱动上传接口返回非 JSON 内容 (${resp.status})`);
+    }
     if (!resp.ok || (json.code && json.code !== 'OK')) {
-      throw new Error(json.message || `上传失败 (${resp.status})`);
+      const baseMsg = json.message || `上传失败 (${resp.status})`;
+      const traceSuffix = json.trace_id ? ` [${json.trace_id}]` : '';
+      throw new Error(`${baseMsg}${traceSuffix}`);
     }
     return json.data;
   },
   testDatasourceConfig: (body: any) => apiRequest('/api/v1/datasources/test', { method: 'POST', body: JSON.stringify(body) }),
-  testDatasource: (code: string) => apiRequest(`/api/v1/datasources/${code}/test`, { method: 'POST' }),
+  testDatasource: (code: string) => apiRequest(`/api/v1/datasources/${encodeURIComponent(code)}/test`, { method: 'POST' }),
   queryDatasource: (code: string, sql: string) =>
-    apiRequest<{ rowCount: number; rows: any[] }>(`/api/v1/datasources/${code}/query`, {
+    apiRequest<{ rowCount: number; rows: any[] }>(`/api/v1/datasources/${encodeURIComponent(code)}/query`, {
       method: 'POST',
       body: JSON.stringify({ sql }),
     }),
@@ -144,7 +155,7 @@ export const dmpApi = {
     return apiRequest<{ items: any[] }>(`/api/v1/metadata/changes${s ? `?${s}` : ''}`);
   },
   listTables: (layer?: string) =>
-    apiRequest<{ items: any[] }>(`/api/v1/metadata/tables${layer ? `?layer=${layer}` : ''}`),
+    apiRequest<{ items: any[] }>(`/api/v1/metadata/tables${layer ? `?layer=${encodeURIComponent(layer)}` : ''}`),
   listColumns: (tableId: number) => apiRequest<{ items: any[] }>(`/api/v1/metadata/tables/${tableId}/columns`),
   searchMetadataColumns: (keyword: string) =>
     apiRequest<{ items: any[] }>(`/api/v1/metadata/columns/search?keyword=${encodeURIComponent(keyword)}`),
@@ -167,7 +178,7 @@ export const dmpApi = {
   exportModelYaml: (code: string) =>
     apiRequest<{ modelCode: string; yaml: string }>(`/api/v1/semantic/models/${encodeURIComponent(code)}/yaml`),
   listMetrics: (modelCode?: string) =>
-    apiRequest<{ items: any[] }>(`/api/v1/catalog/metrics${modelCode ? `?modelCode=${modelCode}` : ''}`),
+    apiRequest<{ items: any[] }>(`/api/v1/catalog/metrics${modelCode ? `?modelCode=${encodeURIComponent(modelCode)}` : ''}`),
   listAdminMetrics: (modelCode?: string, status?: string) => {
     const qs = new URLSearchParams();
     if (modelCode) qs.set('modelCode', modelCode);
@@ -178,10 +189,10 @@ export const dmpApi = {
   reloadSemanticYaml: () => apiRequest('/api/v1/semantic/reload', { method: 'POST' }),
   saveMetric: (body: any) => apiRequest('/api/v1/semantic/metrics', { method: 'POST', body: JSON.stringify(body) }),
   changeMetricStatus: (code: string, status: string) =>
-    apiRequest(`/api/v1/semantic/metrics/${code}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
-  listMetricVersions: (code: string) => apiRequest<{ items: any[] }>(`/api/v1/semantic/metrics/${code}/versions`),
+    apiRequest(`/api/v1/semantic/metrics/${encodeURIComponent(code)}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+  listMetricVersions: (code: string) => apiRequest<{ items: any[] }>(`/api/v1/semantic/metrics/${encodeURIComponent(code)}/versions`),
   rollbackMetric: (code: string, versionNo: number) =>
-    apiRequest(`/api/v1/semantic/metrics/${code}/rollback/${versionNo}`, { method: 'POST' }),
+    apiRequest(`/api/v1/semantic/metrics/${encodeURIComponent(code)}/rollback/${versionNo}`, { method: 'POST' }),
   queryMetrics: (body: any, headers?: Record<string, string>) =>
     apiRequest<{ rows: any[]; meta: any }>('/api/v1/metrics/query', {
       method: 'POST',
@@ -320,6 +331,7 @@ export const dmpApi = {
 
   // 集群节点监控与负载保护
   getClusterOverview: () => apiRequest<any>('/api/v1/cluster/overview'),
+  getClusterExecutors: () => apiRequest<Record<string, any>>('/api/v1/cluster/executors'),
   updateClusterThresholds: (body: { cpuThresholdPct?: number; heapThresholdPct?: number; maxSlots?: number }) =>
     apiRequest<any>('/api/v1/cluster/thresholds', { method: 'PUT', body: JSON.stringify(body) }),
   setClusterNodeDrain: (nodeId: string, draining: boolean) =>

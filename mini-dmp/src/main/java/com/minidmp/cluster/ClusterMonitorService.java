@@ -4,6 +4,7 @@ import com.hazelcast.cluster.Member;
 import com.hazelcast.collection.ISet;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
+import com.minidmp.common.DmpExecutorPools;
 import com.minidmp.config.HazelcastConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -319,6 +320,7 @@ public class ClusterMonitorService {
         overview.put("totalRowsPerSec", totalRowsPerSec);
         overview.put("totalMbPerSec", Math.round((totalBytesPerSec / (1024.0 * 1024.0)) * 100.0) / 100.0);
         overview.put("thresholds", currentThresholds());
+        overview.put("executorPools", DmpExecutorPools.getPoolStats());
         overview.put("nodes", nodeList);
         return overview;
     }

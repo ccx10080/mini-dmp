@@ -128,21 +128,24 @@
 
       <a-layout-content class="dmp-content">
         <div class="dmp-content-inner">
-          <OverviewPlaygroundView v-if="activeMenu === 'overview'" @navigate="setMenu" />
-          <DatasourcesView v-else-if="activeMenu === 'datasources'" />
-          <DataIntegrationView v-else-if="activeMenu === 'integration'" />
-          <WorkbenchView v-else-if="activeMenu === 'workbench'" />
-          <AdhocWorkbenchView v-else-if="activeMenu === 'adhoc'" :initial-app="adhocTargetApp" @navigate="setMenu" />
-          <ChineseReportView v-else-if="activeMenu === 'reports'" />
-          <DataAppsView v-else-if="activeMenu === 'data-apps'" @navigate="setMenu" @open-adhoc="openAdhocWithApp" />
-          <AssetsView v-else-if="activeMenu === 'assets'" @trace-lineage="openLineageForNode" @navigate="setMenu" />
-          <SchedulerView v-else-if="activeMenu === 'scheduler'" default-tab="jobs" @navigate="setMenu" />
-          <SchedulerView v-else-if="activeMenu === 'cluster'" default-tab="cluster" @navigate="setMenu" />
-          <DataModelsView v-else-if="activeMenu === 'models'" @navigate="setMenu" />
-          <MetricsView v-else-if="activeMenu === 'metrics'" @navigate="setMenu" />
-          <LineageView v-else-if="activeMenu === 'lineage'" :initial-node="lineageTargetNode" @navigate="setMenu" />
-          <QualityView v-else-if="activeMenu === 'quality'" />
-          <SecurityView v-else-if="activeMenu === 'security'" />
+          <AsyncViewState v-if="viewError" mode="error" :message="viewError" />
+          <template v-else>
+            <OverviewPlaygroundView v-if="activeMenu === 'overview'" @navigate="setMenu" />
+            <DatasourcesView v-else-if="activeMenu === 'datasources'" />
+            <DataIntegrationView v-else-if="activeMenu === 'integration'" />
+            <WorkbenchView v-else-if="activeMenu === 'workbench'" />
+            <AdhocWorkbenchView v-else-if="activeMenu === 'adhoc'" :initial-app="adhocTargetApp" @navigate="setMenu" />
+            <ChineseReportView v-else-if="activeMenu === 'reports'" />
+            <DataAppsView v-else-if="activeMenu === 'data-apps'" @navigate="setMenu" @open-adhoc="openAdhocWithApp" />
+            <AssetsView v-else-if="activeMenu === 'assets'" @trace-lineage="openLineageForNode" @navigate="setMenu" />
+            <SchedulerView v-else-if="activeMenu === 'scheduler'" default-tab="jobs" @navigate="setMenu" />
+            <SchedulerView v-else-if="activeMenu === 'cluster'" default-tab="cluster" @navigate="setMenu" />
+            <DataModelsView v-else-if="activeMenu === 'models'" @navigate="setMenu" />
+            <MetricsView v-else-if="activeMenu === 'metrics'" @navigate="setMenu" />
+            <LineageView v-else-if="activeMenu === 'lineage'" :initial-node="lineageTargetNode" @navigate="setMenu" />
+            <QualityView v-else-if="activeMenu === 'quality'" />
+            <SecurityView v-else-if="activeMenu === 'security'" />
+          </template>
         </div>
       </a-layout-content>
     </a-layout>
@@ -151,27 +154,41 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, h, onErrorCaptured, onMounted, onUnmounted, ref } from 'vue';
 import { Message } from '@arco-design/web-vue';
 import MiniDmpLogo from './components/MiniDmpLogo.vue';
 import EnvironmentDrawer from './components/EnvironmentDrawer.vue';
+import AsyncViewState from './components/AsyncViewState.vue';
 import { getActiveEnv } from './api/client';
 import type { SavedDataApp } from './utils/dataAppsStore';
 
-const OverviewPlaygroundView = defineAsyncComponent(() => import('./views/OverviewPlaygroundView.vue'));
-const DatasourcesView = defineAsyncComponent(() => import('./views/DatasourcesView.vue'));
-const DataIntegrationView = defineAsyncComponent(() => import('./views/DataIntegrationView.vue'));
-const WorkbenchView = defineAsyncComponent(() => import('./views/WorkbenchView.vue'));
-const AdhocWorkbenchView = defineAsyncComponent(() => import('./views/AdhocWorkbenchView.vue'));
-const ChineseReportView = defineAsyncComponent(() => import('./views/ChineseReportView.vue'));
-const DataAppsView = defineAsyncComponent(() => import('./views/DataAppsView.vue'));
-const AssetsView = defineAsyncComponent(() => import('./views/AssetsView.vue'));
-const SchedulerView = defineAsyncComponent(() => import('./views/SchedulerView.vue'));
-const DataModelsView = defineAsyncComponent(() => import('./views/DataModelsView.vue'));
-const MetricsView = defineAsyncComponent(() => import('./views/MetricsView.vue'));
-const LineageView = defineAsyncComponent(() => import('./views/LineageView.vue'));
-const QualityView = defineAsyncComponent(() => import('./views/QualityView.vue'));
-const SecurityView = defineAsyncComponent(() => import('./views/SecurityView.vue'));
+const AsyncLoading = { render: () => h(AsyncViewState, { mode: 'loading' }) };
+const AsyncError = { render: () => h(AsyncViewState, { mode: 'error' }) };
+
+function lazyView(loader: () => Promise<any>) {
+  return defineAsyncComponent({
+    loader,
+    loadingComponent: AsyncLoading,
+    errorComponent: AsyncError,
+    delay: 120,
+    timeout: 15_000,
+  });
+}
+
+const OverviewPlaygroundView = lazyView(() => import('./views/OverviewPlaygroundView.vue'));
+const DatasourcesView = lazyView(() => import('./views/DatasourcesView.vue'));
+const DataIntegrationView = lazyView(() => import('./views/DataIntegrationView.vue'));
+const WorkbenchView = lazyView(() => import('./views/WorkbenchView.vue'));
+const AdhocWorkbenchView = lazyView(() => import('./views/AdhocWorkbenchView.vue'));
+const ChineseReportView = lazyView(() => import('./views/ChineseReportView.vue'));
+const DataAppsView = lazyView(() => import('./views/DataAppsView.vue'));
+const AssetsView = lazyView(() => import('./views/AssetsView.vue'));
+const SchedulerView = lazyView(() => import('./views/SchedulerView.vue'));
+const DataModelsView = lazyView(() => import('./views/DataModelsView.vue'));
+const MetricsView = lazyView(() => import('./views/MetricsView.vue'));
+const LineageView = lazyView(() => import('./views/LineageView.vue'));
+const QualityView = lazyView(() => import('./views/QualityView.vue'));
+const SecurityView = lazyView(() => import('./views/SecurityView.vue'));
 
 const collapsed = ref(false);
 const validMenus = [
@@ -204,10 +221,17 @@ const styleTheme = ref<'modern' | 'business'>('modern');
 const isDark = ref(false);
 const activeEnv = ref<string>(getActiveEnv());
 const envDrawerVisible = ref(false);
+const viewError = ref<string | null>(null);
+
+onErrorCaptured((err) => {
+  viewError.value = err instanceof Error ? err.message : String(err || '页面渲染异常');
+  return false;
+});
 
 function setMenu(menu: string) {
   const target = menu === 'governance' ? 'quality' : menu;
   if (!validMenus.includes(target)) return;
+  viewError.value = null;
   activeMenu.value = target;
   if (window.location.hash !== `#/${target}`) {
     window.location.hash = `#/${target}`;
@@ -267,6 +291,11 @@ function toggleDark() {
   localStorage.setItem('mini-dmp-dark', String(isDark.value));
 }
 
+function handleHashChange() {
+  viewError.value = null;
+  activeMenu.value = readHashMenu();
+}
+
 onMounted(() => {
   const savedStyle = localStorage.getItem('mini-dmp-style');
   if (savedStyle === 'business' || savedStyle === 'modern') {
@@ -277,9 +306,11 @@ onMounted(() => {
     document.body.setAttribute('arco-theme', 'dark');
   }
   applyTheme();
-  window.addEventListener('hashchange', () => {
-    activeMenu.value = readHashMenu();
-  });
+  window.addEventListener('hashchange', handleHashChange);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('hashchange', handleHashChange);
 });
 </script>
 

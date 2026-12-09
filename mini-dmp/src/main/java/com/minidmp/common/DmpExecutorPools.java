@@ -7,6 +7,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -14,8 +16,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 全局共享有界命名线程池注册中心：
- * 替代各引擎按请求临时创建 Executors.newFixedThreadPool，
- * 避免高并发请求下线程无限膨胀，并按业务隔离批量调度池与分片执行池防止嵌套死锁。
+ * 替代各引擎按请求临时创建 Executors.newFixedThreadPool / newScheduledThreadPool，
+ * 避免高并发请求下线程无限膨胀，并按业务隔离批量调度池、分片执行池与 CDC 定时轮询池防止嵌套死锁。
  */
 @Component
 public class DmpExecutorPools {
@@ -24,6 +26,7 @@ public class DmpExecutorPools {
     private static final ThreadPoolExecutor SYNC_SHARD_POOL = buildPool("dmp-sync-shard", 4, 16, 256);
     private static final ThreadPoolExecutor WORKFLOW_DAG_POOL = buildPool("dmp-wf-dag", 4, 12, 128);
     private static final ThreadPoolExecutor ETL_MDI_POOL = buildPool("dmp-etl-mdi", 4, 12, 128);
+    private static final ScheduledThreadPoolExecutor CDC_SCHEDULER_POOL = buildScheduledPool("dmp-cdc-sched", 4);
 
     public static ExecutorService syncBatchPool() {
         return SYNC_BATCH_POOL;
@@ -41,12 +44,17 @@ public class DmpExecutorPools {
         return ETL_MDI_POOL;
     }
 
+    public static ScheduledExecutorService cdcScheduler() {
+        return CDC_SCHEDULER_POOL;
+    }
+
     public static Map<String, Object> getPoolStats() {
         Map<String, Object> stats = new LinkedHashMap<>();
         stats.put("syncBatch", describe(SYNC_BATCH_POOL));
         stats.put("syncShard", describe(SYNC_SHARD_POOL));
         stats.put("workflowDag", describe(WORKFLOW_DAG_POOL));
         stats.put("etlMdi", describe(ETL_MDI_POOL));
+        stats.put("cdcScheduler", describe(CDC_SCHEDULER_POOL));
         return stats;
     }
 
@@ -61,22 +69,33 @@ public class DmpExecutorPools {
         return m;
     }
 
-    private static ThreadPoolExecutor buildPool(String prefix, int core, int max, int queueCapacity) {
+    private static ThreadFactory namedDaemonFactory(String prefix) {
         AtomicInteger seq = new AtomicInteger(1);
-        ThreadFactory factory = r -> {
+        return r -> {
             Thread t = new Thread(r, prefix + "-" + seq.getAndIncrement());
             t.setDaemon(true);
             return t;
         };
+    }
+
+    private static ThreadPoolExecutor buildPool(String prefix, int core, int max, int queueCapacity) {
         ThreadPoolExecutor exec = new ThreadPoolExecutor(
                 core,
                 max,
                 60L,
                 TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(queueCapacity),
-                factory,
+                namedDaemonFactory(prefix),
                 new ThreadPoolExecutor.CallerRunsPolicy()
         );
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    private static ScheduledThreadPoolExecutor buildScheduledPool(String prefix, int core) {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(core, namedDaemonFactory(prefix));
+        exec.setRemoveOnCancelPolicy(true);
+        exec.setKeepAliveTime(60L, TimeUnit.SECONDS);
         exec.allowCoreThreadTimeOut(true);
         return exec;
     }
@@ -87,5 +106,6 @@ public class DmpExecutorPools {
         SYNC_SHARD_POOL.shutdown();
         WORKFLOW_DAG_POOL.shutdown();
         ETL_MDI_POOL.shutdown();
+        CDC_SCHEDULER_POOL.shutdownNow();
     }
 }
