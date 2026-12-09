@@ -1,5 +1,6 @@
 package com.minidmp.api;
 
+import com.minidmp.common.SqlIdentifierValidator;
 import com.minidmp.datasource.DatasourceHealthMonitorService;
 import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.DynamicJdbcDriverManager;
@@ -132,9 +133,8 @@ public class DatasourceController {
         String engine = service.loadEngineType(code);
         boolean isNonSql = engine != null && NON_SQL_ENGINES.contains(engine.toLowerCase());
         String upper = sql.toUpperCase();
-        if (!isNonSql && !upper.startsWith("SELECT") && !upper.startsWith("WITH")
-                && !upper.startsWith("SHOW") && !upper.startsWith("DESC")) {
-            throw new IllegalArgumentException("仅允许执行只读 SELECT / WITH / SHOW / DESC 调试查询");
+        if (!isNonSql) {
+            SqlIdentifierValidator.validateReadOnlySql(sql);
         }
 
         int maxRows = 1000;

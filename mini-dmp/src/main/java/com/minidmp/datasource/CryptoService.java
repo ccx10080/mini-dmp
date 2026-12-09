@@ -1,5 +1,7 @@
 package com.minidmp.datasource;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -18,6 +20,8 @@ import java.util.Base64;
 @Component
 public class CryptoService {
 
+    private static final Logger log = LoggerFactory.getLogger(CryptoService.class);
+    private static final String DEFAULT_DEV_SECRET = "mini-dmp-dev-secret-key-2026!!";
     private static final String PREFIX = "ENC(";
     private static final String SUFFIX = ")";
     private static final int IV_LENGTH = 12;
@@ -27,6 +31,9 @@ public class CryptoService {
     private final SecureRandom secureRandom = new SecureRandom();
 
     public CryptoService(@Value("${mini-dmp.security.crypto-secret:mini-dmp-dev-secret-key-2026!!}") String secret) {
+        if (DEFAULT_DEV_SECRET.equals(secret)) {
+            log.warn("CryptoService 正在使用默认开发密钥！生产环境请务必通过环境变量 MINI_DMP_CRYPTO_SECRET 注入高强度随机密钥。");
+        }
         try {
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(secret.getBytes(StandardCharsets.UTF_8));
             this.secretKey = new SecretKeySpec(hash, "AES");

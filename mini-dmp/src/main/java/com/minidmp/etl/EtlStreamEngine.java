@@ -11,6 +11,7 @@ import org.duckdb.DuckDBAppender;
 import org.duckdb.DuckDBConnection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
@@ -52,6 +53,7 @@ public class EtlStreamEngine {
     private static final int MAX_STATE_KEYS = 500_000;
     private static final int MAX_LOOKUP_ROWS = 200_000;
     private static final int MAX_ERROR_SAMPLES = 50;
+    private volatile Path exportSandboxDir = Path.of("./data/exports").toAbsolutePath().normalize();
 
     private final DatasourceService datasourceService;
     private final DuckDbConfig duckDbConfig;
@@ -71,6 +73,28 @@ public class EtlStreamEngine {
                 .connectTimeout(Duration.ofSeconds(5))
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .build();
+    }
+
+    @Value("${mini-dmp.etl.export-dir:./data/exports}")
+    public void setExportSandboxDir(String dir) {
+        if (dir != null && !dir.isBlank()) {
+            this.exportSandboxDir = Path.of(dir).toAbsolutePath().normalize();
+        }
+    }
+
+    /**
+     * 限制文件输出路径在受控导出目录（exportSandboxDir）或系统临时目录（/tmp / java.io.tmpdir）内，拦截路径穿越。
+     */
+    public Path resolveSafeExportPath(String rawPath) {
+        Path base = this.exportSandboxDir.toAbsolutePath().normalize();
+        Path tmpA = Path.of("/tmp").toAbsolutePath().normalize();
+        Path tmpB = Path.of(System.getProperty("java.io.tmpdir", "/tmp")).toAbsolutePath().normalize();
+        Path candidate = Path.of(rawPath);
+        Path resolved = candidate.isAbsolute() ? candidate.toAbsolutePath().normalize() : base.resolve(candidate).normalize();
+        if (!resolved.startsWith(base) && !resolved.startsWith(tmpA) && !resolved.startsWith(tmpB)) {
+            throw new SecurityException("文件输出路径越权，仅允许写入导出沙箱目录: " + base);
+        }
+        return resolved;
     }
 
     public record ExecutionOutcome(
@@ -896,7 +920,7 @@ public class EtlStreamEngine {
         if (filePath.isBlank()) {
             throw new IllegalArgumentException("文件输出 [" + m.stepName + "] 未配置目标文件路径");
         }
-        Path p = Path.of(filePath).toAbsolutePath();
+        Path p = resolveSafeExportPath(filePath);
         if (p.getParent() != null) Files.createDirectories(p.getParent());
 
         String tmpTable = "_etl_fout_" + Math.abs((stepId + System.nanoTime()).hashCode());

@@ -1,5 +1,6 @@
 package com.minidmp.sync;
 
+import com.minidmp.common.SqlIdentifierValidator;
 import com.minidmp.config.DuckDbConfig;
 import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.model.DatasourceConfig;
@@ -63,7 +64,9 @@ public class OfflineSyncService {
     }
 
     private long syncViaJdbcBatch(SyncRequest req) {
-        StringBuilder selectSql = new StringBuilder("SELECT * FROM ").append(req.getSourceTable());
+        String safeSource = SqlIdentifierValidator.requireSafeTableName(req.getSourceTable(), "sourceTable");
+        String safeTarget = SqlIdentifierValidator.requireSafeTableName(req.getTargetTable(), "targetTable");
+        StringBuilder selectSql = new StringBuilder("SELECT * FROM ").append(safeSource);
         boolean isIncremental = "INCREMENTAL".equalsIgnoreCase(req.getSyncMode())
                 && req.getIncrementalColumn() != null && !req.getIncrementalColumn().isBlank()
                 && req.getLastWatermark() != null && !req.getLastWatermark().isBlank();
@@ -107,14 +110,20 @@ public class OfflineSyncService {
     }
 
     private long syncViaDuckDbAttach(SyncRequest req) {
+        String safeSource = SqlIdentifierValidator.requireSafeTableName(req.getSourceTable(), "sourceTable");
+        String safeTarget = SqlIdentifierValidator.requireSafeTableName(req.getTargetTable(), "targetTable");
         String engine = datasourceService.loadEngineType(req.getSourceDatasourceCode());
         DatasourceConfig cfg = datasourceService.loadDecryptedConfig(req.getSourceDatasourceCode());
         if (!"postgres".equalsIgnoreCase(engine) && !"postgresql".equalsIgnoreCase(engine)) {
             throw new IllegalArgumentException("ATTACH 模式当前示例支持 PostgreSQL，其余引擎请使用默认 JDBC 模式");
         }
         String pgUri = buildPostgresAttachUri(cfg);
-        duckDbQueryEngine.syncFromPostgresViaAttach(pgUri, req.getSourceTable(), req.getTargetTable());
-        List<Map<String, Object>> cntRows = duckDbQueryEngine.executeQuery("SELECT COUNT(*) AS cnt FROM " + req.getTargetTable());
+        try {
+            duckDbQueryEngine.syncFromPostgresViaAttach(pgUri, safeSource, safeTarget);
+        } catch (Exception e) {
+            throw new IllegalStateException("DuckDB ATTACH 同步失败: " + SqlIdentifierValidator.redactCredentials(e.getMessage()));
+        }
+        List<Map<String, Object>> cntRows = duckDbQueryEngine.executeQuery("SELECT COUNT(*) AS cnt FROM " + safeTarget);
         Object val = cntRows.isEmpty() ? 0 : cntRows.get(0).get("cnt");
         return val instanceof Number n ? n.longValue() : 0L;
     }

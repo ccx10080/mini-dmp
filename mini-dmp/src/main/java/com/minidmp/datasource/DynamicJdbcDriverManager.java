@@ -1,16 +1,20 @@
 package com.minidmp.datasource;
 
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
@@ -37,13 +41,21 @@ import java.util.stream.Stream;
 public class DynamicJdbcDriverManager {
 
     private static final Logger log = LoggerFactory.getLogger(DynamicJdbcDriverManager.class);
+    private static final long MAX_DRIVER_JAR_BYTES = 50L * 1024 * 1024;
 
     private final Path driversDir;
     private final Set<String> registeredDriverClasses = ConcurrentHashMap.newKeySet();
     private final Map<String, List<String>> jarDriversMap = new ConcurrentHashMap<>();
+    private final List<URLClassLoader> managedLoaders = Collections.synchronizedList(new ArrayList<>());
+    private volatile boolean uploadEnabled = true;
 
     public DynamicJdbcDriverManager(@Value("${mini-dmp.drivers.dir:./drivers}") String dir) {
         this.driversDir = Path.of(dir).toAbsolutePath().normalize();
+    }
+
+    @Value("${mini-dmp.drivers.upload-enabled:true}")
+    public void setUploadEnabled(boolean uploadEnabled) {
+        this.uploadEnabled = uploadEnabled;
     }
 
     @PostConstruct
@@ -60,12 +72,19 @@ public class DynamicJdbcDriverManager {
     }
 
     public Map<String, Object> uploadDriverJar(String originalFileName, byte[] content) {
+        if (!uploadEnabled) {
+            throw new SecurityException("管理员已禁用运行时 JDBC 驱动上传，请将驱动 JAR 离线放置到 ./drivers 目录后重启");
+        }
         if (originalFileName == null || !originalFileName.toLowerCase().endsWith(".jar")) {
             throw new IllegalArgumentException("仅支持上传 .jar 格式的 JDBC 驱动文件");
         }
         if (content == null || content.length == 0) {
             throw new IllegalArgumentException("上传的驱动文件为空");
         }
+        if (content.length > MAX_DRIVER_JAR_BYTES) {
+            throw new IllegalArgumentException("驱动 JAR 体积超过 50MB 上限");
+        }
+        verifyJdbcDriverJarPayload(content);
         String safeName = Path.of(originalFileName).getFileName().toString().replaceAll("[^a-zA-Z0-9._-]", "_");
         try {
             Files.createDirectories(driversDir);
@@ -136,6 +155,27 @@ public class DynamicJdbcDriverManager {
         }
     }
 
+    private void verifyJdbcDriverJarPayload(byte[] content) {
+        if (content.length < 4 || content[0] != 0x50 || content[1] != 0x4B || content[2] != 0x03 || content[3] != 0x04) {
+            throw new IllegalArgumentException("上传文件不是合法的 JAR/ZIP 归档格式");
+        }
+        boolean hasDriverService = false;
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(content))) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if ("META-INF/services/java.sql.Driver".equals(entry.getName())) {
+                    hasDriverService = true;
+                    break;
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("解析驱动 JAR 失败，文件可能已损坏");
+        }
+        if (!hasDriverService) {
+            throw new IllegalArgumentException("上传的 JAR 缺少 META-INF/services/java.sql.Driver 声明，拒绝加载非 JDBC 驱动包");
+        }
+    }
+
     private List<String> loadJar(Path jarPath) throws IOException {
         URL jarUrl = jarPath.toUri().toURL();
         URLClassLoader loader = new URLClassLoader(new URL[]{jarUrl}, this.getClass().getClassLoader());
@@ -153,8 +193,26 @@ public class DynamicJdbcDriverManager {
             }
             loaded.add(className);
         }
+        if (loaded.isEmpty()) {
+            loader.close();
+        } else {
+            managedLoaders.add(loader);
+        }
         jarDriversMap.put(jarPath.getFileName().toString(), loaded);
         return loaded;
+    }
+
+    @PreDestroy
+    public void closeClassLoaders() {
+        synchronized (managedLoaders) {
+            for (URLClassLoader loader : managedLoaders) {
+                try {
+                    loader.close();
+                } catch (IOException ignored) {
+                }
+            }
+            managedLoaders.clear();
+        }
     }
 
     /**
