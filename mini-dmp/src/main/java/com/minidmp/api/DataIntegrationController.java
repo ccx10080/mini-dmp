@@ -1,15 +1,17 @@
 package com.minidmp.api;
 
+import com.minidmp.sync.BatchSyncTaskRequest;
 import com.minidmp.sync.DataIntegrationService;
 import com.minidmp.sync.SyncTaskRequest;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
- * 数据集成中心 API：管理入仓采集、数据共享与跨库直传任务，支持源表/字段自动联动与执行日志查询。
+ * 数据集成中心 API：管理入仓采集、数据共享、跨库直传与整库批量同步任务，支持源表/字段自动联动与执行日志查询。
  */
 @RestController
 @RequestMapping("/api/v1/integration")
@@ -22,13 +24,35 @@ public class DataIntegrationController {
     }
 
     @GetMapping("/tasks")
-    public Map<String, Object> listTasks(@RequestParam(required = false) String direction) {
-        return ok(Map.of("items", service.listTasks(direction)));
+    public Map<String, Object> listTasks(@RequestParam(required = false) String direction,
+                                         @RequestParam(required = false) String batchGroup) {
+        return ok(Map.of("items", service.listTasks(direction, batchGroup)));
     }
 
     @PostMapping("/tasks")
     public Map<String, Object> saveTask(@Valid @RequestBody SyncTaskRequest req) {
         return ok(service.saveTask(req));
+    }
+
+    @PostMapping("/tasks/batch")
+    public Map<String, Object> createBatchTasks(@Valid @RequestBody BatchSyncTaskRequest req) {
+        return ok(service.createBatchTasks(req));
+    }
+
+    @PostMapping("/tasks/batch-run")
+    public Map<String, Object> runBatchTasks(@RequestBody Map<String, Object> body) {
+        List<String> taskCodes = body.get("taskCodes") instanceof List<?> list
+                ? list.stream().map(String::valueOf).toList() : List.of();
+        String batchGroup = body.get("batchGroup") == null ? null : String.valueOf(body.get("batchGroup"));
+        Integer concurrency = body.get("concurrency") instanceof Number n ? n.intValue() : 2;
+        return ok(service.executeBatchTasks(taskCodes, batchGroup, concurrency));
+    }
+
+    @PostMapping("/tasks/batch-delete")
+    public Map<String, Object> deleteBatchTasks(@RequestBody Map<String, Object> body) {
+        List<String> taskCodes = body.get("taskCodes") instanceof List<?> list
+                ? list.stream().map(String::valueOf).toList() : List.of();
+        return ok(service.deleteBatchTasks(taskCodes));
     }
 
     @DeleteMapping("/tasks/{taskCode}")
@@ -58,6 +82,11 @@ public class DataIntegrationController {
     @GetMapping("/introspect/tables")
     public Map<String, Object> introspectTables(@RequestParam String datasourceCode) {
         return ok(Map.of("items", service.listSourceTables(datasourceCode)));
+    }
+
+    @GetMapping("/introspect/tables-detail")
+    public Map<String, Object> introspectTablesDetail(@RequestParam String datasourceCode) {
+        return ok(Map.of("items", service.listSourceTablesWithMeta(datasourceCode)));
     }
 
     @GetMapping("/introspect/columns")

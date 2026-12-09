@@ -52,25 +52,73 @@
 
     <!-- 任务列表 -->
     <div class="dmp-card">
-      <div class="dmp-page-header" style="margin-bottom: 14px">
-        <a-radio-group v-model="dirFilter" type="button" size="small" @change="loadTasks">
-          <a-radio value="ALL">全部任务</a-radio>
-          <a-radio value="INGEST">入仓采集</a-radio>
-          <a-radio value="SHARE">数据共享</a-radio>
-          <a-radio value="TRANSFER">跨库直传</a-radio>
-        </a-radio-group>
-        <a-space>
+      <div class="dmp-page-header" style="margin-bottom: 14px; flex-wrap: wrap; gap: 8px">
+        <a-space wrap>
+          <a-radio-group v-model="dirFilter" type="button" size="small" @change="loadTasks">
+            <a-radio value="ALL">全部任务</a-radio>
+            <a-radio value="INGEST">入仓采集</a-radio>
+            <a-radio value="SHARE">数据共享</a-radio>
+            <a-radio value="TRANSFER">跨库直传</a-radio>
+          </a-radio-group>
+          <a-tag
+            v-if="batchGroupFilter"
+            color="arcoblue"
+            closable
+            @close="clearBatchGroupFilter"
+          >
+            批次组：{{ batchGroupFilter }}
+          </a-tag>
+          <a-button
+            v-if="batchGroupFilter"
+            size="mini"
+            type="outline"
+            :loading="batchRunning"
+            @click="runBatchGroup(batchGroupFilter)"
+          >
+            整组运行
+          </a-button>
+        </a-space>
+        <a-space wrap>
+          <template v-if="selectedTaskCodes.length > 0">
+            <a-button size="small" type="outline" status="success" :loading="batchRunning" @click="runSelectedTasks">
+              批量运行 ({{ selectedTaskCodes.length }})
+            </a-button>
+            <a-popconfirm :content="`确认批量删除已选 ${selectedTaskCodes.length} 个任务？`" @ok="deleteSelectedTasks">
+              <a-button size="small" status="danger">批量删除</a-button>
+            </a-popconfirm>
+          </template>
           <a-button size="small" @click="loadAll">刷新</a-button>
+          <a-button size="small" type="outline" @click="batchWizardVisible = true">整库批量同步</a-button>
           <a-button type="primary" size="small" @click="openWizard(null)">+ 新建集成任务</a-button>
         </a-space>
       </div>
 
-      <a-table :data="tasks" :loading="loading" :pagination="false" size="small" :bordered="{ wrapper: true, cell: false }">
+      <a-table
+        v-model:selected-keys="selectedTaskCodes"
+        row-key="task_code"
+        :row-selection="{ type: 'checkbox', showCheckedAll: true }"
+        :data="tasks"
+        :loading="loading"
+        :pagination="false"
+        size="small"
+        :bordered="{ wrapper: true, cell: false }"
+      >
         <template #columns>
-          <a-table-column title="任务名称" :width="190">
+          <a-table-column title="任务名称" :width="210">
             <template #cell="{ record }">
               <div style="font-weight: 600">{{ record.task_name }}</div>
-              <div style="font-size: 11px; color: var(--dmp-text-muted)">{{ record.task_code }}</div>
+              <div style="display: flex; align-items: center; gap: 6px; margin-top: 2px; flex-wrap: wrap">
+                <span style="font-size: 11px; color: var(--dmp-text-muted)">{{ record.task_code }}</span>
+                <a-tag
+                  v-if="record.batch_group"
+                  size="small"
+                  color="arcoblue"
+                  style="cursor: pointer; font-size: 10px"
+                  @click="filterByBatchGroup(record.batch_group)"
+                >
+                  {{ record.batch_group }}
+                </a-tag>
+              </div>
             </template>
           </a-table-column>
           <a-table-column title="方向" :width="95">
@@ -422,6 +470,93 @@
         </a-space>
       </div>
     </a-drawer>
+
+    <!-- 整库批量同步向导 -->
+    <BatchSyncWizardDrawer
+      v-model:visible="batchWizardVisible"
+      :datasources="datasources"
+      @completed="onBatchWizardCompleted"
+    />
+
+    <!-- 整库/多表批量执行结果弹窗 -->
+    <a-modal
+      v-model:visible="batchResultVisible"
+      title="批量同步执行报告"
+      :width="820"
+      :footer="false"
+    >
+      <template v-if="batchExecSummary">
+        <a-row :gutter="12" style="margin-bottom: 14px">
+          <a-col :span="6">
+            <div class="dmp-kpi-card" style="padding: 10px 12px">
+              <div>
+                <div class="dmp-kpi-label">成功 / 总任务</div>
+                <div class="dmp-kpi-value" style="font-size: 18px">
+                  <span style="color: #00b42a">{{ batchExecSummary.successCount }}</span> / {{ batchExecSummary.total }}
+                </div>
+              </div>
+            </div>
+          </a-col>
+          <a-col :span="6">
+            <div class="dmp-kpi-card" style="padding: 10px 12px">
+              <div>
+                <div class="dmp-kpi-label">总写入行数</div>
+                <div class="dmp-kpi-value" style="font-size: 18px">{{ batchExecSummary.totalWrittenRows }}</div>
+              </div>
+            </div>
+          </a-col>
+          <a-col :span="6">
+            <div class="dmp-kpi-card" style="padding: 10px 12px">
+              <div>
+                <div class="dmp-kpi-label">总隔离脏数据</div>
+                <div class="dmp-kpi-value" style="font-size: 18px; color: #ff7d00">{{ batchExecSummary.totalDirtyRows }}</div>
+              </div>
+            </div>
+          </a-col>
+          <a-col :span="6">
+            <div class="dmp-kpi-card" style="padding: 10px 12px">
+              <div>
+                <div class="dmp-kpi-label">总耗时（并发={{ batchExecSummary.concurrency }}）</div>
+                <div class="dmp-kpi-value" style="font-size: 18px">{{ batchExecSummary.durationMs }} ms</div>
+              </div>
+            </div>
+          </a-col>
+        </a-row>
+
+        <a-table
+          :data="batchExecSummary.results || []"
+          :pagination="{ pageSize: 10 }"
+          size="small"
+          :bordered="{ wrapper: true, cell: false }"
+        >
+          <template #columns>
+            <a-table-column title="任务编码" data-index="taskCode" :width="150" ellipsis tooltip />
+            <a-table-column title="源表 → 目标表" ellipsis tooltip>
+              <template #cell="{ record }">
+                <span style="font-family: monospace; font-size: 11.5px">
+                  {{ record.sourceTable || '-' }} → {{ record.targetTable || '-' }}
+                </span>
+              </template>
+            </a-table-column>
+            <a-table-column title="状态" :width="85">
+              <template #cell="{ record }">
+                <a-tag :color="record.status === 'SUCCESS' ? 'green' : 'red'" bordered>{{ record.status }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="读 / 写" :width="95">
+              <template #cell="{ record }">{{ record.readRows }} / {{ record.writtenRows }}</template>
+            </a-table-column>
+            <a-table-column title="策略 / 异常" :width="200" ellipsis tooltip>
+              <template #cell="{ record }">
+                <span v-if="record.status === 'SUCCESS'" style="font-size: 11.5px">{{ record.writeStrategy || '-' }}</span>
+                <span v-else style="color: #f53f3f; font-size: 11.5px">{{ record.error || '执行失败' }}</span>
+              </template>
+            </a-table-column>
+            <a-table-column title="耗时(ms)" data-index="durationMs" :width="80" />
+          </template>
+        </a-table>
+      </template>
+    </a-modal>
     </template>
   </a-space>
 </template>
@@ -432,6 +567,7 @@ import { Message } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 import CdcStreamsPanel from '../components/CdcStreamsPanel.vue';
 import KafkaStreamsPanel from '../components/KafkaStreamsPanel.vue';
+import BatchSyncWizardDrawer from '../components/BatchSyncWizardDrawer.vue';
 
 const integrationTab = ref<'batch' | 'cdc' | 'kafka'>('batch');
 const datasources = ref<any[]>([]);
@@ -439,10 +575,16 @@ const sourceTables = ref<string[]>([]);
 const tasks = ref<any[]>([]);
 const logs = ref<any[]>([]);
 const dirFilter = ref('ALL');
+const batchGroupFilter = ref('');
+const selectedTaskCodes = ref<string[]>([]);
 const loading = ref(false);
 const runningCode = ref('');
+const batchRunning = ref(false);
 
 const drawerVisible = ref(false);
+const batchWizardVisible = ref(false);
+const batchResultVisible = ref(false);
+const batchExecSummary = ref<any>(null);
 const isEdit = ref(false);
 const step = ref(1);
 const dirtyDrawerVisible = ref(false);
@@ -498,7 +640,9 @@ function dirColor(d: string) {
 async function loadTasks() {
   loading.value = true;
   try {
-    tasks.value = (await dmpApi.listSyncTasks(dirFilter.value)).items || [];
+    tasks.value = (await dmpApi.listSyncTasks(dirFilter.value, batchGroupFilter.value || undefined)).items || [];
+    const existingSet = new Set(tasks.value.map((t) => t.task_code));
+    selectedTaskCodes.value = selectedTaskCodes.value.filter((c) => existingSet.has(c));
   } catch (e: any) {
     Message.error(e.message);
   } finally {
@@ -664,6 +808,70 @@ async function removeTask(code: string) {
     await loadAll();
   } catch (e: any) {
     Message.error(e.message);
+  }
+}
+
+async function filterByBatchGroup(group: string) {
+  batchGroupFilter.value = group;
+  await loadTasks();
+}
+
+async function clearBatchGroupFilter() {
+  batchGroupFilter.value = '';
+  await loadTasks();
+}
+
+async function runBatchGroup(group: string) {
+  batchRunning.value = true;
+  try {
+    const res = await dmpApi.runBatchSyncTasks({ batchGroup: group, concurrency: 2 });
+    batchExecSummary.value = res;
+    batchResultVisible.value = true;
+    Message.success(`整组执行完成：成功 ${res.successCount} / ${res.total}，写入 ${res.totalWrittenRows} 行`);
+    await loadAll();
+  } catch (e: any) {
+    Message.error(`整组执行失败：${e.message}`);
+  } finally {
+    batchRunning.value = false;
+  }
+}
+
+async function runSelectedTasks() {
+  if (selectedTaskCodes.value.length === 0) return;
+  batchRunning.value = true;
+  try {
+    const res = await dmpApi.runBatchSyncTasks({ taskCodes: selectedTaskCodes.value, concurrency: 2 });
+    batchExecSummary.value = res;
+    batchResultVisible.value = true;
+    Message.success(`批量执行完成：成功 ${res.successCount} / ${res.total}，写入 ${res.totalWrittenRows} 行`);
+    await loadAll();
+  } catch (e: any) {
+    Message.error(`批量执行失败：${e.message}`);
+  } finally {
+    batchRunning.value = false;
+  }
+}
+
+async function deleteSelectedTasks() {
+  if (selectedTaskCodes.value.length === 0) return;
+  try {
+    const res = await dmpApi.deleteBatchSyncTasks(selectedTaskCodes.value);
+    Message.success(`已批量删除 ${res.deletedCount} 个任务`);
+    selectedTaskCodes.value = [];
+    await loadAll();
+  } catch (e: any) {
+    Message.error(`批量删除失败：${e.message}`);
+  }
+}
+
+async function onBatchWizardCompleted(res: any) {
+  if (res?.batchGroup) {
+    batchGroupFilter.value = res.batchGroup;
+  }
+  await loadAll();
+  if (res?.execution) {
+    batchExecSummary.value = res.execution;
+    batchResultVisible.value = true;
   }
 }
 

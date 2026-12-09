@@ -13,6 +13,9 @@ public class SyncTaskRequest {
     @NotBlank(message = "taskName 不能为空")
     private String taskName;
 
+    /** 整库批量同步所属批次组（单表任务可为空） */
+    private String batchGroup;
+
     /** INGEST（入仓采集）/ SHARE（数据共享）/ TRANSFER（跨库直传） */
     private String direction = "INGEST";
 
@@ -61,6 +64,9 @@ public class SyncTaskRequest {
 
     public String getTaskName() { return taskName; }
     public void setTaskName(String taskName) { this.taskName = taskName; }
+
+    public String getBatchGroup() { return batchGroup; }
+    public void setBatchGroup(String batchGroup) { this.batchGroup = batchGroup; }
 
     public String getDirection() { return direction; }
     public void setDirection(String direction) { this.direction = direction; }

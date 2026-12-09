@@ -230,10 +230,24 @@ export const dmpApi = {
   deleteJob: (name: string) => apiRequest(`/api/v1/scheduler/jobs/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   listJobLogs: () => apiRequest<{ items: any[] }>('/api/v1/scheduler/logs'),
 
-  // 数据集成（入仓采集 / 数据共享 / 跨库直传）
-  listSyncTasks: (direction?: string) =>
-    apiRequest<{ items: any[] }>(`/api/v1/integration/tasks${direction && direction !== 'ALL' ? `?direction=${direction}` : ''}`),
+  // 数据集成（入仓采集 / 数据共享 / 跨库直传 / 整库批量同步）
+  listSyncTasks: (direction?: string, batchGroup?: string) => {
+    const qs = new URLSearchParams();
+    if (direction && direction !== 'ALL') qs.set('direction', direction);
+    if (batchGroup) qs.set('batchGroup', batchGroup);
+    const s = qs.toString();
+    return apiRequest<{ items: any[] }>(`/api/v1/integration/tasks${s ? `?${s}` : ''}`);
+  },
   saveSyncTask: (body: any) => apiRequest('/api/v1/integration/tasks', { method: 'POST', body: JSON.stringify(body) }),
+  createBatchSyncTasks: (body: any) =>
+    apiRequest<any>('/api/v1/integration/tasks/batch', { method: 'POST', body: JSON.stringify(body) }),
+  runBatchSyncTasks: (body: { taskCodes?: string[]; batchGroup?: string; concurrency?: number }) =>
+    apiRequest<any>('/api/v1/integration/tasks/batch-run', { method: 'POST', body: JSON.stringify(body) }),
+  deleteBatchSyncTasks: (taskCodes: string[]) =>
+    apiRequest<{ deletedCount: number; deletedTaskCodes: string[] }>('/api/v1/integration/tasks/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ taskCodes }),
+    }),
   deleteSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}`, { method: 'DELETE' }),
   runSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}/run`, { method: 'POST' }),
   listSyncLogs: () => apiRequest<{ items: any[] }>('/api/v1/integration/logs'),
@@ -247,6 +261,8 @@ export const dmpApi = {
   },
   introspectTables: (dsCode: string) =>
     apiRequest<{ items: string[] }>(`/api/v1/integration/introspect/tables?datasourceCode=${encodeURIComponent(dsCode)}`),
+  introspectTablesDetail: (dsCode: string) =>
+    apiRequest<{ items: any[] }>(`/api/v1/integration/introspect/tables-detail?datasourceCode=${encodeURIComponent(dsCode)}`),
   introspectColumns: (dsCode: string, tableName: string) =>
     apiRequest<{ items: any[] }>(
       `/api/v1/integration/introspect/columns?datasourceCode=${encodeURIComponent(dsCode)}&tableName=${encodeURIComponent(tableName)}`
@@ -382,7 +398,7 @@ export const dmpApi = {
   injectReconcileDemoDiff: () =>
     apiRequest<any>('/api/v1/reconcile/demo/inject-diff', { method: 'POST' }),
 
-  // Kafka 实时流式入仓（Hazelcast Jet）
+  // Kafka 实时流式入仓（Hazelcast Jet + JSON Path 拆列 + DLQ 死信队列）
   listKafkaStreamJobs: () => apiRequest<{ items: any[] }>('/api/v1/streaming/kafka/jobs'),
   saveKafkaStreamJob: (body: any) =>
     apiRequest<any>('/api/v1/streaming/kafka/jobs', { method: 'POST', body: JSON.stringify(body) }),
@@ -390,10 +406,30 @@ export const dmpApi = {
     apiRequest<any>(`/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/start`, { method: 'POST' }),
   stopKafkaStreamJob: (jobCode: string) =>
     apiRequest<any>(`/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/stop`, { method: 'POST' }),
-  simulateKafkaStreamJob: (jobCode: string, count = 50) =>
-    apiRequest<any>(`/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/simulate?count=${count}`, { method: 'POST' }),
+  simulateKafkaStreamJob: (jobCode: string, count = 50, dirtyCount = 0) =>
+    apiRequest<any>(
+      `/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/simulate?count=${count}&dirtyCount=${dirtyCount}`,
+      { method: 'POST' }
+    ),
   previewKafkaStreamTarget: (jobCode: string, limit = 30) =>
     apiRequest<{ items: any[] }>(`/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/preview?limit=${limit}`),
+  listKafkaDlqRecords: (jobCode: string, status?: string, limit = 100) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (status && status !== 'ALL') qs.set('status', status);
+    return apiRequest<{ items: any[] }>(
+      `/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/dlq?${qs.toString()}`
+    );
+  },
+  replayKafkaDlqRecords: (jobCode: string, body?: { dlqIds?: number[]; overridePayload?: string }) =>
+    apiRequest<any>(`/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/dlq/replay`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  clearKafkaDlqRecords: (jobCode: string, status?: string) =>
+    apiRequest<any>(
+      `/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}/dlq${status && status !== 'ALL' ? `?status=${encodeURIComponent(status)}` : ''}`,
+      { method: 'DELETE' }
+    ),
   deleteKafkaStreamJob: (jobCode: string) =>
     apiRequest<any>(`/api/v1/streaming/kafka/jobs/${encodeURIComponent(jobCode)}`, { method: 'DELETE' }),
 };

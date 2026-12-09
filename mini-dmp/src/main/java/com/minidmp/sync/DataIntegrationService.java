@@ -16,14 +16,19 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 统一数据集成服务：接入 HighSpeedSyncEngine（DataX 级流式分片 + DuckDBAppender + 外部库并发重写），
- * 支持入仓采集（INGEST）、数据共享导出（SHARE）与跨库直传（TRANSFER）。
+ * 支持入仓采集（INGEST）、数据共享导出（SHARE）、跨库直传（TRANSFER）以及整库批量同步向导。
  */
 @Service
 public class DataIntegrationService {
@@ -59,6 +64,7 @@ public class DataIntegrationService {
     public void initAndSeed() {
         // 兼容老 H2 数据库文件，自动补齐新增列与脏数据审计表（无需删库）
         try {
+            metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS batch_group VARCHAR(64)");
             metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS split_pk VARCHAR(64)");
             metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS parallelism INT NOT NULL DEFAULT 4");
             metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS max_rows_per_sec BIGINT NOT NULL DEFAULT 0");
@@ -124,14 +130,28 @@ public class DataIntegrationService {
     }
 
     public List<Map<String, Object>> listTasks(String direction) {
-        List<Map<String, Object>> rows = (direction != null && !direction.isBlank() && !"ALL".equalsIgnoreCase(direction))
-                ? metaJdbc.queryForList("SELECT * FROM dmp_sync_task WHERE direction = ? ORDER BY id DESC", direction.toUpperCase())
-                : metaJdbc.queryForList("SELECT * FROM dmp_sync_task ORDER BY id DESC");
+        return listTasks(direction, null);
+    }
+
+    public List<Map<String, Object>> listTasks(String direction, String batchGroup) {
+        StringBuilder sql = new StringBuilder("SELECT * FROM dmp_sync_task WHERE 1=1 ");
+        List<Object> args = new ArrayList<>();
+        if (direction != null && !direction.isBlank() && !"ALL".equalsIgnoreCase(direction)) {
+            sql.append("AND direction = ? ");
+            args.add(direction.trim().toUpperCase());
+        }
+        if (batchGroup != null && !batchGroup.isBlank()) {
+            sql.append("AND batch_group = ? ");
+            args.add(batchGroup.trim());
+        }
+        sql.append("ORDER BY id DESC");
+        List<Map<String, Object>> rows = metaJdbc.queryForList(sql.toString(), args.toArray());
         return rows.stream().map(this::enrichTaskRow).toList();
     }
 
     public Map<String, Object> saveTask(SyncTaskRequest req) {
         String mappingsJson = toJson(req.getFieldMappings() == null ? List.of() : req.getFieldMappings());
+        String batchGroup = (req.getBatchGroup() == null || req.getBatchGroup().isBlank()) ? null : req.getBatchGroup().trim();
         int batch = req.getBatchSize() == null ? 2000 : Math.max(100, Math.min(req.getBatchSize(), 50000));
         int parallel = req.getParallelism() == null ? 4 : Math.max(1, Math.min(req.getParallelism(), 16));
         long maxRowsPerSec = req.getMaxRowsPerSec() == null ? 0L : Math.max(0L, req.getMaxRowsPerSec());
@@ -147,13 +167,13 @@ public class DataIntegrationService {
                 "SELECT id FROM dmp_sync_task WHERE task_code = ?", Long.class, req.getTaskCode());
         if (!existing.isEmpty()) {
             metaJdbc.update(
-                    "UPDATE dmp_sync_task SET task_name=?, direction=?, source_ds_code=?, source_table=?, where_clause=?, " +
+                    "UPDATE dmp_sync_task SET task_name=?, batch_group=?, direction=?, source_ds_code=?, source_table=?, where_clause=?, " +
                     "target_ds_code=?, target_table=?, field_mappings=?, sync_mode=?, engine_mode=?, incremental_col=?, " +
                     "primary_key_col=?, last_watermark=?, batch_size=?, split_pk=?, parallelism=?, " +
                     "max_rows_per_sec=?, max_bytes_per_sec=?, max_source_concurrency=?, " +
                     "max_dirty_records=?, max_dirty_ratio=?, atomic_swap=?, upsert_strategy=?, cron_expression=?, " +
                     "auto_lineage=?, auto_metadata=?, auto_dqc=?, updated_at=CURRENT_TIMESTAMP WHERE task_code=?",
-                    req.getTaskName(), req.getDirection().toUpperCase(), req.getSourceDsCode(), req.getSourceTable(),
+                    req.getTaskName(), batchGroup, req.getDirection().toUpperCase(), req.getSourceDsCode(), req.getSourceTable(),
                     req.getWhereClause(), req.getTargetDsCode(), req.getTargetTable(), mappingsJson,
                     req.getSyncMode().toUpperCase(), req.getEngineMode().toUpperCase(), req.getIncrementalCol(),
                     req.getPrimaryKeyCol(), req.getLastWatermark(), batch, req.getSplitPk(), parallel,
@@ -163,12 +183,12 @@ public class DataIntegrationService {
                     Boolean.TRUE.equals(req.getAutoDqc()), req.getTaskCode());
         } else {
             metaJdbc.update(
-                    "INSERT INTO dmp_sync_task (task_code, task_name, direction, source_ds_code, source_table, where_clause, " +
+                    "INSERT INTO dmp_sync_task (task_code, task_name, batch_group, direction, source_ds_code, source_table, where_clause, " +
                     "target_ds_code, target_table, field_mappings, sync_mode, engine_mode, incremental_col, primary_key_col, " +
                     "last_watermark, batch_size, split_pk, parallelism, max_rows_per_sec, max_bytes_per_sec, max_source_concurrency, " +
                     "max_dirty_records, max_dirty_ratio, atomic_swap, upsert_strategy, cron_expression, auto_lineage, auto_metadata, auto_dqc) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    req.getTaskCode(), req.getTaskName(), req.getDirection().toUpperCase(), req.getSourceDsCode(),
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    req.getTaskCode(), req.getTaskName(), batchGroup, req.getDirection().toUpperCase(), req.getSourceDsCode(),
                     req.getSourceTable(), req.getWhereClause(), req.getTargetDsCode(), req.getTargetTable(), mappingsJson,
                     req.getSyncMode().toUpperCase(), req.getEngineMode().toUpperCase(), req.getIncrementalCol(),
                     req.getPrimaryKeyCol(), req.getLastWatermark(), batch, req.getSplitPk(), parallel,
@@ -225,6 +245,378 @@ public class DataIntegrationService {
                 (schema != null ? " AND table_schema = '" + schema.replace("'", "''") + "'" : "") +
                 " ORDER BY ordinal_position";
         return datasourceService.queryByCode(datasourceCode, sql);
+    }
+
+    /**
+     * 整库嗅探：两次元数据查询获取源库全部表、字段清单，并智能推荐主键列与增量水位线列。
+     */
+    public List<Map<String, Object>> listSourceTablesWithMeta(String datasourceCode) {
+        String tableSql = "SELECT table_schema, table_name, table_type FROM information_schema.tables " +
+                "WHERE table_type IN ('BASE TABLE', 'VIEW') ORDER BY table_schema, table_name";
+        String colSql = "SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns " +
+                "ORDER BY table_schema, table_name, ordinal_position";
+        List<Map<String, Object>> tableRows = datasourceService.queryByCode(datasourceCode, tableSql);
+        List<Map<String, Object>> colRows = List.of();
+        try {
+            colRows = datasourceService.queryByCode(datasourceCode, colSql);
+        } catch (Exception e) {
+            log.warn("Bulk column introspection failed for {}: {}", datasourceCode, e.getMessage());
+        }
+
+        Map<String, List<Map<String, String>>> colsByTable = new LinkedHashMap<>();
+        for (Map<String, Object> cr : colRows) {
+            String schema = str(cr, "table_schema");
+            String table = str(cr, "table_name");
+            if (IGNORED_SCHEMAS.contains(schema.toLowerCase(Locale.ROOT)) || table.isBlank()) continue;
+            String key = (schema.isBlank() ? table : schema + "." + table).toLowerCase(Locale.ROOT);
+            Map<String, String> colInfo = new LinkedHashMap<>();
+            colInfo.put("columnName", str(cr, "column_name"));
+            colInfo.put("dataType", str(cr, "data_type"));
+            colsByTable.computeIfAbsent(key, k -> new ArrayList<>()).add(colInfo);
+        }
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> tr : tableRows) {
+            String schema = str(tr, "table_schema");
+            String table = str(tr, "table_name");
+            String tableType = str(tr, "table_type");
+            if (IGNORED_SCHEMAS.contains(schema.toLowerCase(Locale.ROOT)) || table.isBlank()) continue;
+            String fullTable = schema.isBlank() ? table : schema + "." + table;
+            List<Map<String, String>> colDetails = colsByTable.getOrDefault(fullTable.toLowerCase(Locale.ROOT), List.of());
+            List<String> colNames = colDetails.stream().map(c -> c.get("columnName")).toList();
+
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("sourceTable", fullTable);
+            item.put("schemaName", schema);
+            item.put("tableName", table);
+            item.put("tableType", tableType.isBlank() ? "BASE TABLE" : tableType);
+            item.put("columnCount", colNames.size());
+            item.put("columns", colNames);
+            item.put("columnDetails", colDetails);
+            item.put("suggestedPk", suggestPrimaryKey(table, colDetails));
+            item.put("suggestedIncrementalCol", suggestIncrementalCol(colDetails));
+            result.add(item);
+        }
+        return result;
+    }
+
+    /**
+     * 整库批量生成同步任务（支持统一命名规则、逐表主键/增量覆盖、同名跳过及创建后立即并发执行）。
+     */
+    public Map<String, Object> createBatchTasks(BatchSyncTaskRequest req) {
+        if (req.getTables() == null || req.getTables().isEmpty()) {
+            throw new IllegalArgumentException("至少选择一张源表");
+        }
+        String direction = (req.getDirection() == null || req.getDirection().isBlank())
+                ? "INGEST" : req.getDirection().trim().toUpperCase(Locale.ROOT);
+        String batchGroup = (req.getBatchGroup() != null && !req.getBatchGroup().isBlank())
+                ? sanitizeIdentifier(req.getBatchGroup().trim(), 64)
+                : sanitizeIdentifier("batch_" + req.getSourceDsCode() + "_" + (System.currentTimeMillis() % 100000), 64);
+        String targetSchema = req.getTargetSchema() == null ? "" : req.getTargetSchema().trim();
+        String tablePrefix = req.getTargetTablePrefix() == null ? "" : req.getTargetTablePrefix().trim();
+        String tableSuffix = req.getTargetTableSuffix() == null ? "" : req.getTargetTableSuffix().trim();
+        String codePrefix = (req.getTaskCodePrefix() != null && !req.getTaskCodePrefix().isBlank())
+                ? req.getTaskCodePrefix().trim()
+                : direction.toLowerCase(Locale.ROOT) + "_";
+        String defaultSyncMode = (req.getSyncMode() == null || req.getSyncMode().isBlank())
+                ? "FULL" : req.getSyncMode().trim().toUpperCase(Locale.ROOT);
+        String defaultEngineMode = (req.getEngineMode() == null || req.getEngineMode().isBlank())
+                ? "JDBC" : req.getEngineMode().trim().toUpperCase(Locale.ROOT);
+        boolean overwrite = req.getOverwriteExisting() == null || Boolean.TRUE.equals(req.getOverwriteExisting());
+
+        int createdCount = 0;
+        int updatedCount = 0;
+        int skippedCount = 0;
+        List<String> savedTaskCodes = new ArrayList<>();
+        List<String> skippedTaskCodes = new ArrayList<>();
+        List<Map<String, Object>> taskSummaries = new ArrayList<>();
+        Set<String> usedCodesInBatch = new HashSet<>();
+
+        for (BatchSyncTaskRequest.TableSpec spec : req.getTables()) {
+            if (spec == null || spec.getSourceTable() == null || spec.getSourceTable().isBlank()) continue;
+            String srcTable = spec.getSourceTable().trim();
+            String srcSchema = srcTable.contains(".") ? srcTable.substring(0, srcTable.indexOf('.')) : "";
+            String bareTable = srcTable.contains(".") ? srcTable.substring(srcTable.indexOf('.') + 1) : srcTable;
+
+            String tgtTable = (spec.getTargetTable() != null && !spec.getTargetTable().isBlank())
+                    ? spec.getTargetTable().trim()
+                    : buildBatchTargetTable(targetSchema, tablePrefix, bareTable, tableSuffix);
+
+            String rawCode = (spec.getTaskCode() != null && !spec.getTaskCode().isBlank())
+                    ? spec.getTaskCode().trim()
+                    : codePrefix + bareTable;
+            String taskCode = sanitizeIdentifier(rawCode, 64);
+            if (usedCodesInBatch.contains(taskCode) && !srcSchema.isBlank()) {
+                taskCode = sanitizeIdentifier(codePrefix + srcSchema + "_" + bareTable, 64);
+            }
+            int dupSeq = 2;
+            String baseCode = taskCode;
+            while (usedCodesInBatch.contains(taskCode)) {
+                taskCode = sanitizeIdentifier(baseCode + "_" + (dupSeq++), 64);
+            }
+            usedCodesInBatch.add(taskCode);
+
+            List<Long> existing = metaJdbc.queryForList(
+                    "SELECT id FROM dmp_sync_task WHERE task_code = ?", Long.class, taskCode);
+            boolean alreadyExists = !existing.isEmpty();
+            if (alreadyExists && !overwrite) {
+                skippedCount++;
+                skippedTaskCodes.add(taskCode);
+                Map<String, Object> skippedItem = new LinkedHashMap<>();
+                skippedItem.put("taskCode", taskCode);
+                skippedItem.put("sourceTable", srcTable);
+                skippedItem.put("targetTable", tgtTable);
+                skippedItem.put("action", "SKIPPED");
+                taskSummaries.add(skippedItem);
+                continue;
+            }
+
+            String effectiveSyncMode = (spec.getSyncMode() != null && !spec.getSyncMode().isBlank())
+                    ? spec.getSyncMode().trim().toUpperCase(Locale.ROOT) : defaultSyncMode;
+            String pkCol = spec.getPrimaryKeyCol() == null ? "" : spec.getPrimaryKeyCol().trim();
+            String incCol = spec.getIncrementalCol() == null ? "" : spec.getIncrementalCol().trim();
+            String fallbackNote = null;
+            if ("UPSERT".equals(effectiveSyncMode) && pkCol.isBlank()) {
+                effectiveSyncMode = "FULL";
+                fallbackNote = "未指定主键，已自动降级为 FULL";
+            }
+
+            SyncTaskRequest taskReq = new SyncTaskRequest();
+            taskReq.setTaskCode(taskCode);
+            taskReq.setTaskName((spec.getTaskName() != null && !spec.getTaskName().isBlank())
+                    ? spec.getTaskName().trim() : "整库同步 · " + bareTable);
+            taskReq.setBatchGroup(batchGroup);
+            taskReq.setDirection(direction);
+            taskReq.setSourceDsCode(req.getSourceDsCode().trim());
+            taskReq.setSourceTable(srcTable);
+            taskReq.setWhereClause(spec.getWhereClause());
+            taskReq.setTargetDsCode(req.getTargetDsCode().trim());
+            taskReq.setTargetTable(tgtTable);
+            taskReq.setSyncMode(effectiveSyncMode);
+            taskReq.setEngineMode(defaultEngineMode);
+            taskReq.setPrimaryKeyCol(pkCol.isBlank() ? null : pkCol);
+            taskReq.setIncrementalCol(incCol.isBlank() ? null : incCol);
+            taskReq.setSplitPk(spec.getSplitPk());
+            taskReq.setBatchSize(req.getBatchSize());
+            taskReq.setParallelism(req.getParallelism());
+            taskReq.setMaxRowsPerSec(req.getMaxRowsPerSec());
+            taskReq.setMaxBytesPerSec(req.getMaxBytesPerSec());
+            taskReq.setMaxSourceConcurrency(req.getMaxSourceConcurrency());
+            taskReq.setMaxDirtyRecords(req.getMaxDirtyRecords());
+            taskReq.setMaxDirtyRatio(req.getMaxDirtyRatio());
+            taskReq.setAtomicSwap(req.getAtomicSwap());
+            taskReq.setUpsertStrategy(req.getUpsertStrategy());
+            taskReq.setCronExpression(req.getCronExpression());
+            taskReq.setAutoLineage(req.getAutoLineage());
+            taskReq.setAutoMetadata(req.getAutoMetadata());
+            taskReq.setAutoDqc(req.getAutoDqc());
+
+            saveTask(taskReq);
+            savedTaskCodes.add(taskCode);
+            if (alreadyExists) {
+                updatedCount++;
+            } else {
+                createdCount++;
+            }
+
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("taskCode", taskCode);
+            item.put("sourceTable", srcTable);
+            item.put("targetTable", tgtTable);
+            item.put("syncMode", effectiveSyncMode);
+            item.put("primaryKeyCol", pkCol);
+            item.put("incrementalCol", incCol);
+            item.put("action", alreadyExists ? "UPDATED" : "CREATED");
+            if (fallbackNote != null) {
+                item.put("note", fallbackNote);
+            }
+            taskSummaries.add(item);
+        }
+
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("batchGroup", batchGroup);
+        resp.put("totalRequested", req.getTables().size());
+        resp.put("createdCount", createdCount);
+        resp.put("updatedCount", updatedCount);
+        resp.put("skippedCount", skippedCount);
+        resp.put("savedTaskCodes", savedTaskCodes);
+        resp.put("skippedTaskCodes", skippedTaskCodes);
+        resp.put("tasks", taskSummaries);
+
+        if (Boolean.TRUE.equals(req.getRunImmediately()) && !savedTaskCodes.isEmpty()) {
+            resp.put("execution", executeBatchTasks(savedTaskCodes, null, req.getConcurrency()));
+        }
+        return resp;
+    }
+
+    /**
+     * 整库/多表批量执行：受控并发逐表同步，单表失败隔离不中断整组。
+     */
+    public Map<String, Object> executeBatchTasks(List<String> taskCodes, String batchGroup, Integer concurrency) {
+        long start = System.currentTimeMillis();
+        List<String> resolvedCodes = new ArrayList<>();
+        if (taskCodes != null && !taskCodes.isEmpty()) {
+            for (String code : taskCodes) {
+                if (code != null && !code.isBlank() && !resolvedCodes.contains(code.trim())) {
+                    resolvedCodes.add(code.trim());
+                }
+            }
+        } else if (batchGroup != null && !batchGroup.isBlank()) {
+            resolvedCodes.addAll(metaJdbc.queryForList(
+                    "SELECT task_code FROM dmp_sync_task WHERE batch_group = ? ORDER BY id ASC",
+                    String.class, batchGroup.trim()));
+        }
+        if (resolvedCodes.isEmpty()) {
+            throw new IllegalArgumentException("没有可执行的同步任务");
+        }
+
+        int threads = Math.min(resolvedCodes.size(), Math.max(1, Math.min(concurrency == null ? 2 : concurrency, 4)));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Map<String, Object>> results = new ArrayList<>();
+        try {
+            List<CompletableFuture<Map<String, Object>>> futures = new ArrayList<>();
+            for (String code : resolvedCodes) {
+                futures.add(CompletableFuture.supplyAsync(() -> runSingleForBatch(code), pool));
+            }
+            for (CompletableFuture<Map<String, Object>> f : futures) {
+                results.add(f.join());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        int successCount = 0;
+        int failedCount = 0;
+        long totalRead = 0;
+        long totalWritten = 0;
+        long totalDirty = 0;
+        for (Map<String, Object> r : results) {
+            if ("SUCCESS".equals(r.get("status"))) {
+                successCount++;
+            } else {
+                failedCount++;
+            }
+            totalRead += r.get("readRows") instanceof Number n ? n.longValue() : 0L;
+            totalWritten += r.get("writtenRows") instanceof Number n ? n.longValue() : 0L;
+            totalDirty += r.get("dirtyRows") instanceof Number n ? n.longValue() : 0L;
+        }
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("batchGroup", batchGroup);
+        summary.put("total", results.size());
+        summary.put("successCount", successCount);
+        summary.put("failedCount", failedCount);
+        summary.put("totalReadRows", totalRead);
+        summary.put("totalWrittenRows", totalWritten);
+        summary.put("totalDirtyRows", totalDirty);
+        summary.put("concurrency", threads);
+        summary.put("durationMs", System.currentTimeMillis() - start);
+        summary.put("results", results);
+        return summary;
+    }
+
+    public Map<String, Object> deleteBatchTasks(List<String> taskCodes) {
+        List<String> deleted = new ArrayList<>();
+        if (taskCodes != null) {
+            for (String code : taskCodes) {
+                if (code != null && !code.isBlank()) {
+                    deleteTask(code.trim());
+                    deleted.add(code.trim());
+                }
+            }
+        }
+        return Map.of("deletedCount", deleted.size(), "deletedTaskCodes", deleted);
+    }
+
+    private Map<String, Object> runSingleForBatch(String taskCode) {
+        long t0 = System.currentTimeMillis();
+        String srcTable = "";
+        String tgtTable = "";
+        try {
+            List<Map<String, Object>> rows = metaJdbc.queryForList(
+                    "SELECT source_table, target_table FROM dmp_sync_task WHERE task_code = ?", taskCode);
+            if (!rows.isEmpty()) {
+                srcTable = String.valueOf(rows.get(0).getOrDefault("source_table", ""));
+                tgtTable = String.valueOf(rows.get(0).getOrDefault("target_table", ""));
+            }
+            Map<String, Object> exec = executeTask(taskCode, "BATCH");
+            Map<String, Object> item = new LinkedHashMap<>(exec);
+            item.put("sourceTable", srcTable);
+            item.put("targetTable", tgtTable);
+            return item;
+        } catch (Exception e) {
+            Map<String, Object> failed = new LinkedHashMap<>();
+            failed.put("taskCode", taskCode);
+            failed.put("sourceTable", srcTable);
+            failed.put("targetTable", tgtTable);
+            failed.put("status", "FAILED");
+            failed.put("readRows", 0L);
+            failed.put("writtenRows", 0L);
+            failed.put("dirtyRows", 0L);
+            failed.put("durationMs", System.currentTimeMillis() - t0);
+            failed.put("error", e.getMessage());
+            return failed;
+        }
+    }
+
+    private String buildBatchTargetTable(String targetSchema, String prefix, String bareTable, String suffix) {
+        String name = prefix + bareTable + suffix;
+        return targetSchema.isBlank() ? name : targetSchema + "." + name;
+    }
+
+    private String sanitizeIdentifier(String raw, int maxLen) {
+        String cleaned = raw.replaceAll("[^A-Za-z0-9_]", "_").replaceAll("_+", "_");
+        if (cleaned.startsWith("_")) cleaned = cleaned.substring(1);
+        if (cleaned.endsWith("_")) cleaned = cleaned.substring(0, cleaned.length() - 1);
+        if (cleaned.isBlank()) cleaned = "sync_task";
+        return cleaned.length() > maxLen ? cleaned.substring(0, maxLen) : cleaned;
+    }
+
+    private String suggestPrimaryKey(String bareTable, List<Map<String, String>> cols) {
+        if (cols == null || cols.isEmpty()) return "";
+        String lowerTable = bareTable.toLowerCase(Locale.ROOT);
+        for (Map<String, String> c : cols) {
+            String name = c.get("columnName");
+            if ("id".equalsIgnoreCase(name)) return name;
+        }
+        for (Map<String, String> c : cols) {
+            String name = c.get("columnName");
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lower.equals(lowerTable + "_id") || (lowerTable.endsWith("s") && lower.equals(lowerTable.substring(0, lowerTable.length() - 1) + "_id"))) {
+                return name;
+            }
+        }
+        for (Map<String, String> c : cols) {
+            String name = c.get("columnName");
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lower.endsWith("_id") || lower.startsWith("pk_")) return name;
+        }
+        for (Map<String, String> c : cols) {
+            String name = c.get("columnName");
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lower.endsWith("_code") || lower.endsWith("_no")) return name;
+        }
+        return "";
+    }
+
+    private String suggestIncrementalCol(List<Map<String, String>> cols) {
+        if (cols == null || cols.isEmpty()) return "";
+        List<String> preferred = List.of(
+                "updated_at", "update_time", "gmt_modified", "modify_time", "modified_at",
+                "last_modified", "update_date", "created_at", "create_time",
+                "pay_date", "biz_date", "dt", "etl_time", "event_time");
+        for (String p : preferred) {
+            for (Map<String, String> c : cols) {
+                if (p.equalsIgnoreCase(c.get("columnName"))) return c.get("columnName");
+            }
+        }
+        for (Map<String, String> c : cols) {
+            String dt = c.getOrDefault("dataType", "").toUpperCase(Locale.ROOT);
+            if (dt.contains("TIMESTAMP") || dt.contains("DATETIME") || dt.contains("DATE")) {
+                return c.get("columnName");
+            }
+        }
+        return "";
     }
 
     public Map<String, Object> executeTask(String taskCode, String triggerType) {

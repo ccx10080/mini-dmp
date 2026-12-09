@@ -32,10 +32,12 @@
       <a-col :span="6">
         <div class="dmp-kpi-card">
           <div>
-            <div class="dmp-kpi-label">流计算引擎</div>
-            <div class="dmp-kpi-value" style="font-size: 16px">Hazelcast Jet 5.5</div>
+            <div class="dmp-kpi-label">死信队列（DLQ）拦截</div>
+            <div class="dmp-kpi-value" :style="{ color: totalDlq > 0 ? '#ff7d00' : undefined }">
+              {{ totalDlq.toLocaleString() }}
+            </div>
           </div>
-          <div class="dmp-kpi-icon" style="background: rgba(15, 198, 194, 0.12); color: #0fc6c2"><icon-apps /></div>
+          <div class="dmp-kpi-icon" style="background: rgba(255, 125, 0, 0.12); color: #ff7d00"><icon-exclamation-circle /></div>
         </div>
       </a-col>
     </a-row>
@@ -46,7 +48,7 @@
         <div>
           <div class="dmp-section-title" style="margin-bottom: 2px">Kafka → DuckDB ODS 实时流任务（Hazelcast Jet）</div>
           <div style="font-size: 12px; color: var(--dmp-text-secondary)">
-            基于 Hazelcast Jet <code>KafkaSources</code> 微批消费 JSON 消息写入 DuckDB ODS；无外部 Broker 时可直接点「Jet 模拟流演练」端到端验证。
+            支持 JSON Path 拆列映射与强类型落库，解析失败/缺必填字段自动隔离至死信队列（DLQ）并支持修复重放。
           </div>
         </div>
         <a-space>
@@ -70,23 +72,43 @@
                 <span style="color: #165dff; margin: 0 4px">→</span>
                 {{ record.target_table }}
               </div>
-              <div style="font-size: 11px; color: var(--dmp-text-secondary)">
-                CG: {{ record.consumer_group }} · Offset: {{ record.auto_offset_reset }} · Batch: {{ record.batch_size }}
+              <div style="font-size: 11px; color: var(--dmp-text-secondary); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 2px">
+                <span>CG: {{ record.consumer_group }} · Batch: {{ record.batch_size }}</span>
+                <a-tag v-if="(record.fieldMappings || []).length > 0" size="small" color="arcoblue" bordered>
+                  拆列 {{ record.fieldMappings.length }} 字段
+                </a-tag>
+                <a-tag v-if="record.dlq_enabled !== false" size="small" color="green" bordered>DLQ</a-tag>
               </div>
             </template>
           </a-table-column>
-          <a-table-column title="Jet 状态" :width="115">
+          <a-table-column title="Jet 状态" :width="105">
             <template #cell="{ record }">
               <a-tag :color="statusColor(record.status)" bordered size="small">{{ record.status }}</a-tag>
             </template>
           </a-table-column>
-          <a-table-column title="累计入仓" :width="105">
+          <a-table-column title="累计入仓" :width="100">
             <template #cell="{ record }">
               <strong style="font-variant-numeric: tabular-nums">{{ Number(record.ingested_rows || 0).toLocaleString() }}</strong> 条
             </template>
           </a-table-column>
+          <a-table-column title="死信 DLQ" :width="95">
+            <template #cell="{ record }">
+              <a-tag
+                v-if="Number(record.dlq_rows || 0) > 0"
+                color="orange"
+                bordered
+                style="cursor: pointer"
+                @click="openDlqDrawer(record)"
+              >
+                {{ record.dlq_rows }} 条
+              </a-tag>
+              <a-button v-else size="mini" type="text" style="color: var(--dmp-text-secondary)" @click="openDlqDrawer(record)">
+                0
+              </a-button>
+            </template>
+          </a-table-column>
           <a-table-column title="最近状态说明" data-index="last_message" ellipsis tooltip />
-          <a-table-column title="操作" :width="210">
+          <a-table-column title="操作" :width="215">
             <template #cell="{ record }">
               <a-space size="mini">
                 <a-button
@@ -111,15 +133,17 @@
                   size="mini"
                   type="outline"
                   :loading="simCode === record.job_code"
-                  @click="simulateJob(record.job_code)"
+                  @click="simulateJob(record.job_code, 30, 0)"
                 >
                   模拟演练
                 </a-button>
                 <a-dropdown trigger="click">
                   <a-button size="mini">更多 ▾</a-button>
                   <template #content>
-                    <a-doption @click="openPreview(record)">预览 ODS</a-doption>
-                    <a-doption @click="openDrawer(record)">编辑任务</a-doption>
+                    <a-doption @click="simulateJob(record.job_code, 25, 5)">含脏消息演练 (+5 DLQ)</a-doption>
+                    <a-doption @click="openPreview(record)">预览 ODS 拆列结果</a-doption>
+                    <a-doption @click="openDlqDrawer(record)">死信队列（DLQ）审计</a-doption>
+                    <a-doption @click="openDrawer(record)">编辑任务与拆列映射</a-doption>
                     <a-doption style="color: #f53f3f" @click="confirmDeleteJob(record)">删除任务</a-doption>
                   </template>
                 </a-dropdown>
@@ -130,8 +154,13 @@
       </a-table>
     </div>
 
-    <!-- 新建/编辑抽屉 -->
-    <a-drawer v-model:visible="drawerVisible" :title="isEdit ? `编辑 Kafka 流任务 · ${form.jobCode}` : '新建 Kafka 流任务'" :width="540" :footer="false">
+    <!-- 新建/编辑抽屉（含 JSON Path 拆列映射编辑器与 DLQ 开关） -->
+    <a-drawer
+      v-model:visible="drawerVisible"
+      :title="isEdit ? `编辑 Kafka 流任务 · ${form.jobCode}` : '新建 Kafka 流任务'"
+      :width="760"
+      :footer="false"
+    >
       <a-form :model="form" layout="vertical" size="small">
         <a-row :gutter="12">
           <a-col :span="12">
@@ -145,69 +174,235 @@
             </a-form-item>
           </a-col>
         </a-row>
-        <a-form-item label="Kafka 数据源" required>
-          <a-select v-model="form.kafkaDsCode" allow-create placeholder="选择或输入 Kafka 数据源编码">
-            <a-option v-for="ds in kafkaDatasources" :key="ds.code" :value="ds.code">
-              {{ ds.name }} ({{ ds.code }})
-            </a-option>
-          </a-select>
-          <template #extra>请先在「数据源管理」中新增 Apache Kafka 类型数据源</template>
-        </a-form-item>
         <a-row :gutter="12">
           <a-col :span="12">
-            <a-form-item label="订阅 Topic" required>
-              <a-input v-model="form.topic" placeholder="如 ods_trade_events" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="12">
-            <a-form-item label="Consumer Group" required>
-              <a-input v-model="form.consumerGroup" placeholder="mini-dmp-jet-cg" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-        <a-form-item label="目标 DuckDB ODS 表名" required>
-          <a-input v-model="form.targetTable" placeholder="如 ods.ods_kafka_trade_events" />
-        </a-form-item>
-        <a-row :gutter="12">
-          <a-col :span="12">
-            <a-form-item label="起始 Offset 策略">
-              <a-select v-model="form.autoOffsetReset">
-                <a-option value="latest">latest（从最新消费）</a-option>
-                <a-option value="earliest">earliest（从最早回溯）</a-option>
+            <a-form-item label="Kafka 数据源" required>
+              <a-select v-model="form.kafkaDsCode" allow-create placeholder="选择或输入 Kafka 数据源编码">
+                <a-option v-for="ds in kafkaDatasources" :key="ds.code" :value="ds.code">
+                  {{ ds.name }} ({{ ds.code }})
+                </a-option>
               </a-select>
             </a-form-item>
           </a-col>
           <a-col :span="12">
-            <a-form-item label="微批落库行数 (Batch Size)">
+            <a-form-item label="目标 DuckDB ODS 表名" required>
+              <a-input v-model="form.targetTable" placeholder="如 ods.ods_kafka_trade_events" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+        <a-row :gutter="12">
+          <a-col :span="8">
+            <a-form-item label="订阅 Topic" required>
+              <a-input v-model="form.topic" placeholder="如 ods_trade_events" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="8">
+            <a-form-item label="Consumer Group" required>
+              <a-input v-model="form.consumerGroup" placeholder="mini-dmp-jet-cg" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="4">
+            <a-form-item label="起始 Offset">
+              <a-select v-model="form.autoOffsetReset">
+                <a-option value="latest">latest</a-option>
+                <a-option value="earliest">earliest</a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="4">
+            <a-form-item label="微批行数">
               <a-input-number v-model="form.batchSize" :min="1" :max="5000" />
             </a-form-item>
           </a-col>
         </a-row>
-        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px">
+
+        <!-- JSON Path 拆列映射 -->
+        <div style="margin-top: 8px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center">
+          <div>
+            <span style="font-weight: 600; font-size: 13px">JSON Path 字段提取映射</span>
+            <span style="font-size: 11.5px; color: var(--dmp-text-secondary); margin-left: 8px">
+              支持嵌套路径 <code>$.user.city</code> 与数组下标 <code>$.items[0].sku</code>
+            </span>
+          </div>
+          <a-space size="mini">
+            <a-button size="mini" @click="applyTradeTemplate">加载交易示例模板</a-button>
+            <a-button size="mini" type="outline" @click="addFieldRule">+ 添加字段</a-button>
+          </a-space>
+        </div>
+
+        <a-table
+          :data="form.fieldMappings"
+          :pagination="false"
+          size="small"
+          :bordered="{ wrapper: true, cell: false }"
+          style="margin-bottom: 14px"
+        >
+          <template #columns>
+            <a-table-column title="JSON Path" :width="170">
+              <template #cell="{ record }">
+                <a-input v-model="record.jsonPath" size="mini" placeholder="$.order_id" />
+              </template>
+            </a-table-column>
+            <a-table-column title="目标列名" :width="135">
+              <template #cell="{ record }">
+                <a-input v-model="record.targetCol" size="mini" placeholder="order_id" />
+              </template>
+            </a-table-column>
+            <a-table-column title="类型" :width="115">
+              <template #cell="{ record }">
+                <a-select v-model="record.dataType" size="mini">
+                  <a-option value="VARCHAR">VARCHAR</a-option>
+                  <a-option value="BIGINT">BIGINT</a-option>
+                  <a-option value="DOUBLE">DOUBLE</a-option>
+                  <a-option value="BOOLEAN">BOOLEAN</a-option>
+                  <a-option value="DATE">DATE</a-option>
+                  <a-option value="TIMESTAMP">TIMESTAMP</a-option>
+                </a-select>
+              </template>
+            </a-table-column>
+            <a-table-column title="必填" :width="58">
+              <template #cell="{ record }">
+                <a-checkbox v-model="record.required" />
+              </template>
+            </a-table-column>
+            <a-table-column title="默认值（非必填）">
+              <template #cell="{ record }">
+                <a-input v-model="record.defaultValue" size="mini" placeholder="可选" />
+              </template>
+            </a-table-column>
+            <a-table-column title="删" :width="50">
+              <template #cell="{ rowIndex }">
+                <a-button size="mini" type="text" status="danger" @click="form.fieldMappings.splice(rowIndex, 1)">×</a-button>
+              </template>
+            </a-table-column>
+          </template>
+        </a-table>
+
+        <a-row :gutter="16">
+          <a-col :span="12">
+            <a-form-item label="保留原始 payload_json 列">
+              <a-switch v-model="form.keepRawPayload" />
+              <span style="font-size: 11.5px; color: var(--dmp-text-secondary); margin-left: 8px">便于后续溯源未拆列字段</span>
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
+            <a-form-item label="启用死信队列（DLQ）容错隔离">
+              <a-switch v-model="form.dlqEnabled" />
+              <span style="font-size: 11.5px; color: var(--dmp-text-secondary); margin-left: 8px">脏消息入库审计，不阻断流任务</span>
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--dmp-border)">
           <a-button size="small" @click="drawerVisible = false">取消</a-button>
           <a-button type="primary" size="small" :loading="saving" @click="saveJob">保存任务</a-button>
         </div>
       </a-form>
     </a-drawer>
 
-    <!-- ODS 实时入仓数据预览抽屉 -->
-    <a-drawer v-model:visible="previewVisible" :title="`ODS 实时入仓预览 · ${previewTitle}`" :width="860" :footer="false">
+    <!-- ODS 实时入仓动态拆列预览抽屉 -->
+    <a-drawer v-model:visible="previewVisible" :title="`ODS 实时入仓预览 · ${previewTitle}`" :width="960" :footer="false">
       <div style="margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center">
         <span style="font-size: 12px; color: var(--dmp-text-secondary)">
-          展示最近落入 DuckDB 的 {{ previewRows.length }} 条消息（可通过 DuckDB <code>json_extract_string(payload_json, '$.order_id')</code> 直接建视图分析）
+          展示最近落入 DuckDB 的 {{ previewRows.length }} 条消息（已自动按拆列 Schema 渲染全部字段）
         </span>
         <a-button size="mini" :loading="previewLoading" @click="reloadPreview">刷新数据</a-button>
       </div>
-      <a-table :data="previewRows" :loading="previewLoading" :pagination="{ pageSize: 10 }" size="small" :bordered="{ wrapper: true, cell: false }" :scroll="{ x: 'max-content' }">
+      <a-table
+        :data="previewRows"
+        :loading="previewLoading"
+        :pagination="{ pageSize: 10 }"
+        size="small"
+        :bordered="{ wrapper: true, cell: false }"
+        :scroll="{ x: 'max-content' }"
+      >
         <template #columns>
-          <a-table-column title="Partition" data-index="kafka_partition" :width="85" />
-          <a-table-column title="Offset" data-index="kafka_offset" :width="85" />
-          <a-table-column title="Key" data-index="kafka_key" :width="150" />
-          <a-table-column title="Payload JSON" data-index="payload_json" ellipsis tooltip />
-          <a-table-column title="入仓时间" data-index="ingested_at" :width="180" />
+          <a-table-column
+            v-for="col in previewColumns"
+            :key="col"
+            :title="col"
+            :data-index="col"
+            :width="col === 'payload_json' ? 280 : col === 'ingested_at' ? 180 : 125"
+            ellipsis
+            tooltip
+          />
         </template>
       </a-table>
     </a-drawer>
+
+    <!-- 死信队列（DLQ）审计与修复重放抽屉 -->
+    <a-drawer
+      v-model:visible="dlqVisible"
+      :title="`死信队列（DLQ）审计与重放 · ${dlqJob ? dlqJob.job_code : ''}`"
+      :width="920"
+      :footer="false"
+    >
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px">
+        <a-radio-group v-model="dlqStatusFilter" type="button" size="mini" @change="reloadDlq">
+          <a-radio value="ALL">全部</a-radio>
+          <a-radio value="PENDING">待处理 (PENDING)</a-radio>
+          <a-radio value="REPLAYED">已重放 (REPLAYED)</a-radio>
+        </a-radio-group>
+        <a-space size="mini">
+          <a-button size="mini" type="primary" :loading="dlqReplaying" @click="replayAllPending">重放全部待处理</a-button>
+          <a-button size="mini" status="warning" @click="clearReplayedDlq">清理已重放</a-button>
+          <a-button size="mini" :loading="dlqLoading" @click="reloadDlq">刷新</a-button>
+        </a-space>
+      </div>
+
+      <a-table
+        :data="dlqRecords"
+        :loading="dlqLoading"
+        :pagination="{ pageSize: 10 }"
+        size="small"
+        :bordered="{ wrapper: true, cell: false }"
+      >
+        <template #columns>
+          <a-table-column title="Offset" :width="90">
+            <template #cell="{ record }">P{{ record.kafka_partition }}:{{ record.kafka_offset }}</template>
+          </a-table-column>
+          <a-table-column title="状态" :width="100">
+            <template #cell="{ record }">
+              <a-tag :color="record.status === 'REPLAYED' ? 'green' : 'orange'" bordered size="small">{{ record.status }}</a-tag>
+            </template>
+          </a-table-column>
+          <a-table-column title="异常原因" data-index="error_reason" :width="220" ellipsis tooltip />
+          <a-table-column title="原始 Payload" ellipsis tooltip>
+            <template #cell="{ record }">
+              <code style="font-size: 11px">{{ record.raw_payload }}</code>
+            </template>
+          </a-table-column>
+          <a-table-column title="操作" :width="115">
+            <template #cell="{ record }">
+              <a-button
+                v-if="record.status !== 'REPLAYED'"
+                size="mini"
+                type="outline"
+                @click="openFixModal(record)"
+              >
+                修复并重放
+              </a-button>
+              <span v-else style="font-size: 11px; color: var(--dmp-text-secondary)">已入仓</span>
+            </template>
+          </a-table-column>
+        </template>
+      </a-table>
+    </a-drawer>
+
+    <!-- 单条死信修复重放弹窗 -->
+    <a-modal
+      v-model:visible="fixModalVisible"
+      title="修复死信 Payload 并重放落仓"
+      :width="640"
+      ok-text="重放至 DuckDB"
+      :ok-loading="fixSubmitting"
+      @ok="submitFixReplay"
+    >
+      <div v-if="fixingRecord" style="margin-bottom: 10px; font-size: 12px; color: #f53f3f">
+        原错误原因：{{ fixingRecord.error_reason }}
+      </div>
+      <a-textarea v-model="fixPayloadText" :auto-size="{ minRows: 5, maxRows: 12 }" style="font-family: ui-monospace, monospace; font-size: 12px" />
+    </a-modal>
   </a-space>
 </template>
 
@@ -217,6 +412,14 @@ import { Message, Modal } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 
 const props = defineProps<{ datasources: any[] }>();
+
+interface FieldRule {
+  jsonPath: string;
+  targetCol: string;
+  dataType: string;
+  required: boolean;
+  defaultValue: string;
+}
 
 const jobs = ref<any[]>([]);
 const loading = ref(false);
@@ -232,6 +435,18 @@ const previewTitle = ref('');
 const previewRows = ref<any[]>([]);
 const previewLoading = ref(false);
 
+const dlqVisible = ref(false);
+const dlqJob = ref<any>(null);
+const dlqStatusFilter = ref('ALL');
+const dlqLoading = ref(false);
+const dlqReplaying = ref(false);
+const dlqRecords = ref<any[]>([]);
+
+const fixModalVisible = ref(false);
+const fixingRecord = ref<any>(null);
+const fixPayloadText = ref('');
+const fixSubmitting = ref(false);
+
 const form = reactive({
   jobCode: '',
   jobName: '',
@@ -241,6 +456,9 @@ const form = reactive({
   targetTable: 'ods.ods_kafka_events',
   autoOffsetReset: 'latest',
   batchSize: 100,
+  fieldMappings: [] as FieldRule[],
+  keepRawPayload: true,
+  dlqEnabled: true,
 });
 
 const kafkaDatasources = computed(() =>
@@ -249,12 +467,38 @@ const kafkaDatasources = computed(() =>
 
 const runningCount = computed(() => jobs.value.filter((j) => j.status === 'RUNNING').length);
 const totalIngested = computed(() => jobs.value.reduce((s, j) => s + Number(j.ingested_rows || 0), 0));
+const totalDlq = computed(() => jobs.value.reduce((s, j) => s + Number(j.dlq_rows || 0), 0));
+
+const previewColumns = computed(() => {
+  if (previewRows.value.length === 0) return ['kafka_partition', 'kafka_offset', 'kafka_key', 'payload_json', 'ingested_at'];
+  return Object.keys(previewRows.value[0]);
+});
 
 function statusColor(st: string) {
   if (st === 'RUNNING') return 'green';
   if (st === 'FAILED') return 'red';
   if (st === 'STARTING') return 'arcoblue';
   return 'gray';
+}
+
+function addFieldRule() {
+  form.fieldMappings.push({
+    jsonPath: '$.',
+    targetCol: '',
+    dataType: 'VARCHAR',
+    required: false,
+    defaultValue: '',
+  });
+}
+
+function applyTradeTemplate() {
+  form.fieldMappings = [
+    { jsonPath: '$.order_id', targetCol: 'order_id', dataType: 'VARCHAR', required: true, defaultValue: '' },
+    { jsonPath: '$.store_id', targetCol: 'store_id', dataType: 'VARCHAR', required: false, defaultValue: '' },
+    { jsonPath: '$.channel', targetCol: 'channel', dataType: 'VARCHAR', required: false, defaultValue: 'UNKNOWN' },
+    { jsonPath: '$.pay_amt', targetCol: 'pay_amt', dataType: 'DOUBLE', required: true, defaultValue: '' },
+    { jsonPath: '$.pay_date', targetCol: 'pay_date', dataType: 'DATE', required: false, defaultValue: '' },
+  ];
 }
 
 async function loadJobs() {
@@ -279,6 +523,15 @@ function openDrawer(record: any | null) {
     form.targetTable = record.target_table;
     form.autoOffsetReset = record.auto_offset_reset || 'latest';
     form.batchSize = Number(record.batch_size || 100);
+    form.keepRawPayload = record.keep_raw_payload === undefined ? true : Boolean(record.keep_raw_payload);
+    form.dlqEnabled = record.dlq_enabled === undefined ? true : Boolean(record.dlq_enabled);
+    form.fieldMappings = (record.fieldMappings || []).map((m: any) => ({
+      jsonPath: m.jsonPath || '',
+      targetCol: m.targetCol || '',
+      dataType: m.dataType || 'VARCHAR',
+      required: Boolean(m.required),
+      defaultValue: m.defaultValue || '',
+    }));
   } else {
     isEdit.value = false;
     Object.assign(form, {
@@ -290,6 +543,9 @@ function openDrawer(record: any | null) {
       targetTable: 'ods.ods_kafka_events',
       autoOffsetReset: 'latest',
       batchSize: 100,
+      keepRawPayload: true,
+      dlqEnabled: true,
+      fieldMappings: [],
     });
   }
   drawerVisible.value = true;
@@ -302,7 +558,10 @@ async function saveJob() {
   }
   saving.value = true;
   try {
-    await dmpApi.saveKafkaStreamJob({ ...form });
+    await dmpApi.saveKafkaStreamJob({
+      ...form,
+      fieldMappings: form.fieldMappings.filter((m) => m.jsonPath.trim() && m.targetCol.trim()),
+    });
     Message.success('Kafka 流任务已保存');
     drawerVisible.value = false;
     await loadJobs();
@@ -339,10 +598,10 @@ async function stopJob(code: string) {
   }
 }
 
-async function simulateJob(code: string) {
+async function simulateJob(code: string, count = 30, dirtyCount = 0) {
   simCode.value = code;
   try {
-    const res = await dmpApi.simulateKafkaStreamJob(code, 50);
+    const res = await dmpApi.simulateKafkaStreamJob(code, count, dirtyCount);
     Message.success(res.message || `Jet 模拟流演练完成，写入 ${res.writtenRows} 条`);
     await loadJobs();
   } catch (e: any) {
@@ -368,6 +627,80 @@ async function reloadPreview() {
     Message.error(e.message);
   } finally {
     previewLoading.value = false;
+  }
+}
+
+async function openDlqDrawer(record: any) {
+  dlqJob.value = record;
+  dlqStatusFilter.value = 'ALL';
+  dlqVisible.value = true;
+  await reloadDlq();
+}
+
+async function reloadDlq() {
+  if (!dlqJob.value) return;
+  dlqLoading.value = true;
+  try {
+    dlqRecords.value = (await dmpApi.listKafkaDlqRecords(dlqJob.value.job_code, dlqStatusFilter.value, 150)).items || [];
+  } catch (e: any) {
+    Message.error(`加载死信队列失败：${e.message}`);
+  } finally {
+    dlqLoading.value = false;
+  }
+}
+
+async function replayAllPending() {
+  if (!dlqJob.value) return;
+  dlqReplaying.value = true;
+  try {
+    const res = await dmpApi.replayKafkaDlqRecords(dlqJob.value.job_code, {});
+    Message.info(`重放完成：成功 ${res.replayedCount} 条，仍失败 ${res.failedCount} 条`);
+    await Promise.all([reloadDlq(), loadJobs()]);
+  } catch (e: any) {
+    Message.error(e.message);
+  } finally {
+    dlqReplaying.value = false;
+  }
+}
+
+async function clearReplayedDlq() {
+  if (!dlqJob.value) return;
+  try {
+    const res = await dmpApi.clearKafkaDlqRecords(dlqJob.value.job_code, 'REPLAYED');
+    Message.success(`已清理 ${res.deletedCount} 条已重放死信记录`);
+    await reloadDlq();
+  } catch (e: any) {
+    Message.error(e.message);
+  }
+}
+
+function openFixModal(record: any) {
+  fixingRecord.value = record;
+  fixPayloadText.value = record.raw_payload || '';
+  fixModalVisible.value = true;
+}
+
+async function submitFixReplay() {
+  if (!dlqJob.value || !fixingRecord.value) return;
+  fixSubmitting.value = true;
+  try {
+    const res = await dmpApi.replayKafkaDlqRecords(dlqJob.value.job_code, {
+      dlqIds: [Number(fixingRecord.value.id)],
+      overridePayload: fixPayloadText.value,
+    });
+    if (res.replayedCount > 0) {
+      Message.success('死信消息已修复并重放落入 DuckDB ODS');
+      fixModalVisible.value = false;
+      await Promise.all([reloadDlq(), loadJobs()]);
+    } else {
+      const reason = res.errors?.[0]?.reason || '解析仍失败，请检查 JSON 格式与必填字段';
+      Message.error(`重放失败：${reason}`);
+      await reloadDlq();
+    }
+  } catch (e: any) {
+    Message.error(e.message);
+  } finally {
+    fixSubmitting.value = false;
   }
 }
 
