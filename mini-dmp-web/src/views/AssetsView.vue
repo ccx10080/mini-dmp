@@ -53,6 +53,9 @@
               <template #icon><icon-sync /></template>
               扫描元数据
             </a-button>
+            <a-button size="small" type="outline" @click="openDiffDrawer">
+              变更 Diff
+            </a-button>
           </template>
           <a-button v-else size="small" type="primary" :loading="colSearching" @click="runColumnSearch">
             检索字段
@@ -329,6 +332,13 @@
                     <span v-else style="opacity: 0.45">-</span>
                   </template>
                 </a-table-column>
+                <a-table-column title="字段血缘" :width="88" fixed="right">
+                  <template #cell="{ record }">
+                    <a-button size="mini" type="text" @click="jumpToColumnLineage(record.column_name)">
+                      影响分析
+                    </a-button>
+                  </template>
+                </a-table-column>
               </template>
             </a-table>
           </a-tab-pane>
@@ -415,8 +425,189 @@
             </a-table>
             <a-empty v-else description="该表暂未配置 DQC 质量规则，可前往「质量与血缘」新增" />
           </a-tab-pane>
+
+          <!-- Tab 5: 元数据变更历史 -->
+          <a-tab-pane key="changes" :title="`变更历史 (${tableChanges.length})`">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
+              <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+                记录每次元数据扫描捕获的表新增、字段增删及类型/可空性变更审计
+              </span>
+              <a-button size="mini" :loading="tableChangesLoading" @click="loadActiveTableChanges">刷新历史</a-button>
+            </div>
+            <a-table
+              v-if="tableChanges.length"
+              :data="tableChanges"
+              :loading="tableChangesLoading"
+              :pagination="{ pageSize: 10 }"
+              size="small"
+              :bordered="{ wrapper: true, cell: false }"
+            >
+              <template #columns>
+                <a-table-column title="变更类型" :width="125">
+                  <template #cell="{ record }">
+                    <a-tag :color="changeTypeMeta(record.change_type).color" size="small" bordered>
+                      {{ changeTypeMeta(record.change_type).label }}
+                    </a-tag>
+                  </template>
+                </a-table-column>
+                <a-table-column title="字段名" :width="145">
+                  <template #cell="{ record }">
+                    <code v-if="record.column_name" style="font-size: 12px">{{ record.column_name }}</code>
+                    <span v-else style="opacity: 0.45">-</span>
+                  </template>
+                </a-table-column>
+                <a-table-column title="变更前" :width="140" ellipsis tooltip>
+                  <template #cell="{ record }">{{ record.before_value || '-' }}</template>
+                </a-table-column>
+                <a-table-column title="变更后" :width="140" ellipsis tooltip>
+                  <template #cell="{ record }">{{ record.after_value || '-' }}</template>
+                </a-table-column>
+                <a-table-column title="检测时间" :width="165">
+                  <template #cell="{ record }">{{ formatTime(record.detected_at) }}</template>
+                </a-table-column>
+              </template>
+            </a-table>
+            <a-empty v-else description="该表暂无结构变更审计记录，扫描元数据后自动生成" />
+          </a-tab-pane>
         </a-tabs>
       </template>
+    </a-drawer>
+
+    <!-- 元数据变更 Diff 与审计抽屉 -->
+    <a-drawer
+      v-model:visible="diffDrawerVisible"
+      :title="`元数据变更 Diff 与审计 · ${selectedDs}`"
+      :width="820"
+      :footer="false"
+    >
+      <a-tabs v-model:active-key="diffTab" type="rounded" size="small" @change="onDiffTabChange">
+        <a-tab-pane key="live" title="实时结构漂移预检 (Dry-Run)">
+          <div class="diff-toolbar">
+            <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+              对比线上物理库与资产目录差异，不修改现有资产；确认后可一键同步落库
+            </span>
+            <a-space size="mini">
+              <a-button size="mini" :loading="diffLoading" @click="runLiveDiff">重新预检</a-button>
+              <a-button size="mini" type="primary" :loading="diffSyncing" @click="syncFromDiff">同步并落库</a-button>
+            </a-space>
+          </div>
+
+          <div v-if="diffReport" class="diff-kpi-row">
+            <div class="diff-kpi">
+              <div class="diff-kpi-label">线上 / 目录表数</div>
+              <div class="diff-kpi-val">{{ diffReport.liveTableCount }} / {{ diffReport.catalogTableCount }}</div>
+            </div>
+            <div class="diff-kpi">
+              <div class="diff-kpi-label">新增 / 缺失表</div>
+              <div class="diff-kpi-val">
+                <span style="color: #00b42a">+{{ diffReport.tablesAdded }}</span>
+                <span style="margin: 0 4px; opacity: 0.35">/</span>
+                <span style="color: #f53f3f">-{{ diffReport.tablesDropped }}</span>
+              </div>
+            </div>
+            <div class="diff-kpi">
+              <div class="diff-kpi-label">新增 / 删除字段</div>
+              <div class="diff-kpi-val">
+                <span style="color: #165dff">+{{ diffReport.columnsAdded }}</span>
+                <span style="margin: 0 4px; opacity: 0.35">/</span>
+                <span style="color: #f53f3f">-{{ diffReport.columnsRemoved }}</span>
+              </div>
+            </div>
+            <div class="diff-kpi">
+              <div class="diff-kpi-label">类型 / 约束变更</div>
+              <div class="diff-kpi-val" style="color: #ff7d00">{{ diffReport.columnsModified }}</div>
+            </div>
+          </div>
+
+          <a-spin :loading="diffLoading" style="width: 100%">
+            <a-table
+              v-if="diffReport && diffReport.items?.length"
+              :data="diffReport.items"
+              :pagination="{ pageSize: 12 }"
+              size="small"
+              :bordered="{ wrapper: true, cell: false }"
+            >
+              <template #columns>
+                <a-table-column title="变更类型" :width="125">
+                  <template #cell="{ record }">
+                    <a-tag :color="changeTypeMeta(record.changeType).color" size="small" bordered>
+                      {{ changeTypeMeta(record.changeType).label }}
+                    </a-tag>
+                  </template>
+                </a-table-column>
+                <a-table-column title="物理表" :width="205" ellipsis tooltip>
+                  <template #cell="{ record }"><code style="font-size: 12px">{{ record.tableFullName }}</code></template>
+                </a-table-column>
+                <a-table-column title="字段" :width="130">
+                  <template #cell="{ record }">
+                    <code v-if="record.columnName" style="font-size: 12px">{{ record.columnName }}</code>
+                    <span v-else style="opacity: 0.45">-</span>
+                  </template>
+                </a-table-column>
+                <a-table-column title="目录原值" ellipsis tooltip>
+                  <template #cell="{ record }">{{ record.beforeValue || '-' }}</template>
+                </a-table-column>
+                <a-table-column title="线上新值" ellipsis tooltip>
+                  <template #cell="{ record }">{{ record.afterValue || '-' }}</template>
+                </a-table-column>
+              </template>
+            </a-table>
+            <a-empty v-else description="当前数据源线上物理结构与资产目录完全一致，无结构漂移" />
+          </a-spin>
+        </a-tab-pane>
+
+        <a-tab-pane key="history" :title="`历史变更审计 (${changeLogs.length})`">
+          <div class="diff-toolbar">
+            <a-space size="mini">
+              <a-select v-model="changeTypeFilter" size="mini" allow-clear placeholder="全部变更类型" style="width: 150px" @change="loadChangeLogs">
+                <a-option value="TABLE_ADDED">新增表</a-option>
+                <a-option value="TABLE_DROPPED">缺失表</a-option>
+                <a-option value="COLUMN_ADDED">新增字段</a-option>
+                <a-option value="COLUMN_REMOVED">删除字段</a-option>
+                <a-option value="COLUMN_TYPE_CHANGED">类型变更</a-option>
+                <a-option value="COLUMN_NULLABLE_CHANGED">可空性变更</a-option>
+              </a-select>
+              <a-button size="mini" :loading="changeLogsLoading" @click="loadChangeLogs">刷新日志</a-button>
+            </a-space>
+            <span style="font-size: 12px; color: var(--dmp-text-secondary)">数据源：{{ selectedDs }}</span>
+          </div>
+          <a-table
+            :data="changeLogs"
+            :loading="changeLogsLoading"
+            :pagination="{ pageSize: 12 }"
+            size="small"
+            :bordered="{ wrapper: true, cell: false }"
+          >
+            <template #columns>
+              <a-table-column title="变更类型" :width="120">
+                <template #cell="{ record }">
+                  <a-tag :color="changeTypeMeta(record.change_type).color" size="small" bordered>
+                    {{ changeTypeMeta(record.change_type).label }}
+                  </a-tag>
+                </template>
+              </a-table-column>
+              <a-table-column title="物理表" :width="195" ellipsis tooltip>
+                <template #cell="{ record }"><code style="font-size: 12px">{{ record.table_full_name }}</code></template>
+              </a-table-column>
+              <a-table-column title="字段" :width="125">
+                <template #cell="{ record }">
+                  <code v-if="record.column_name" style="font-size: 12px">{{ record.column_name }}</code>
+                  <span v-else style="opacity: 0.45">-</span>
+                </template>
+              </a-table-column>
+              <a-table-column title="变更前" :width="105" ellipsis tooltip>
+                <template #cell="{ record }">{{ record.before_value || '-' }}</template>
+              </a-table-column>
+              <a-table-column title="变更后" :width="105" ellipsis tooltip>
+                <template #cell="{ record }">{{ record.after_value || '-' }}</template>
+              </a-table-column>
+              <a-table-column title="检测时间" :width="155">
+                <template #cell="{ record }">{{ formatTime(record.detected_at) }}</template>
+              </a-table-column>
+            </template>
+          </a-table>
+        </a-tab-pane>
+      </a-tabs>
     </a-drawer>
 
     <!-- 手动新增数据资产弹窗 -->
@@ -523,9 +714,9 @@ const batchSaving = ref(false);
 const colSearching = ref(false);
 const columnSearchResults = ref<any[]>([]);
 
-// Unified Detail Drawer + Data Profiling
+// Unified Detail Drawer + Data Profiling + Change History
 const detailVisible = ref(false);
-const detailTab = ref<'schema' | 'preview' | 'ddl' | 'dqc'>('schema');
+const detailTab = ref<'schema' | 'preview' | 'ddl' | 'dqc' | 'changes'>('schema');
 const activeTable = ref<any>(null);
 const columns = ref<any[]>([]);
 const colsLoading = ref(false);
@@ -536,6 +727,18 @@ const tableTotalRows = ref<number | null>(null);
 const previewLoading = ref(false);
 const previewRows = ref<any[]>([]);
 const runningDqc = ref(false);
+const tableChanges = ref<any[]>([]);
+const tableChangesLoading = ref(false);
+
+// Metadata Schema Diff & Audit Drawer
+const diffDrawerVisible = ref(false);
+const diffTab = ref<'live' | 'history'>('live');
+const diffLoading = ref(false);
+const diffSyncing = ref(false);
+const diffReport = ref<any>(null);
+const changeLogs = ref<any[]>([]);
+const changeLogsLoading = ref(false);
+const changeTypeFilter = ref<string | undefined>(undefined);
 
 const createModalVisible = ref(false);
 const createForm = reactive({
@@ -728,11 +931,114 @@ async function loadAll() {
   }
 }
 
+function changeTypeMeta(type?: string) {
+  switch (type) {
+    case 'TABLE_ADDED':
+      return { label: '新增表', color: 'green' };
+    case 'TABLE_DROPPED':
+      return { label: '缺失表', color: 'red' };
+    case 'COLUMN_ADDED':
+      return { label: '新增字段', color: 'arcoblue' };
+    case 'COLUMN_REMOVED':
+      return { label: '删除字段', color: 'red' };
+    case 'COLUMN_TYPE_CHANGED':
+      return { label: '类型变更', color: 'orange' };
+    case 'COLUMN_NULLABLE_CHANGED':
+      return { label: '可空性变更', color: 'gold' };
+    default:
+      return { label: type || '变更', color: 'gray' };
+  }
+}
+
+function formatTime(val?: string) {
+  if (!val) return '-';
+  return String(val).replace('T', ' ').slice(0, 19);
+}
+
+function jumpToColumnLineage(columnName: string) {
+  if (!activeTable.value || !columnName) return;
+  const colId = `${activeTable.value.schema_name}.${activeTable.value.table_name}.${columnName}`;
+  detailVisible.value = false;
+  emit('trace-lineage', `col:${colId}`);
+}
+
+async function openDiffDrawer() {
+  diffDrawerVisible.value = true;
+  diffTab.value = 'live';
+  await Promise.all([runLiveDiff(), loadChangeLogs()]);
+}
+
+async function runLiveDiff() {
+  if (!selectedDs.value) return;
+  diffLoading.value = true;
+  try {
+    diffReport.value = await dmpApi.previewMetadataDiff(selectedDs.value);
+  } catch (e: any) {
+    Message.error(`预检结构漂移失败：${e.message}`);
+  } finally {
+    diffLoading.value = false;
+  }
+}
+
+async function loadChangeLogs() {
+  changeLogsLoading.value = true;
+  try {
+    const res = await dmpApi.listMetadataChanges({
+      datasourceCode: selectedDs.value,
+      changeType: changeTypeFilter.value,
+      limit: 120,
+    });
+    changeLogs.value = res.items || [];
+  } catch (e: any) {
+    Message.error(`加载变更历史失败：${e.message}`);
+  } finally {
+    changeLogsLoading.value = false;
+  }
+}
+
+function onDiffTabChange(key: string | number) {
+  if (key === 'history') {
+    loadChangeLogs();
+  }
+}
+
+async function syncFromDiff() {
+  if (!selectedDs.value) return;
+  diffSyncing.value = true;
+  try {
+    const res = await dmpApi.scanMetadata(selectedDs.value);
+    const totalCh = res?.diffSummary?.totalChanges ?? 0;
+    Message.success(`同步落库完成：${res.syncedTables} 张表，${res.syncedColumns} 个字段（记录 ${totalCh} 条变更）`);
+    await Promise.all([loadAll(), runLiveDiff(), loadChangeLogs()]);
+  } catch (e: any) {
+    Message.error(e.message);
+  } finally {
+    diffSyncing.value = false;
+  }
+}
+
+async function loadActiveTableChanges() {
+  if (!activeTable.value) return;
+  tableChangesLoading.value = true;
+  try {
+    const res = await dmpApi.listMetadataChanges({ tableId: activeTable.value.id, limit: 80 });
+    tableChanges.value = res.items || [];
+  } catch (e: any) {
+    Message.error(`加载表变更历史失败：${e.message}`);
+  } finally {
+    tableChangesLoading.value = false;
+  }
+}
+
 async function scanSelected() {
   scanning.value = true;
   try {
     const res = await dmpApi.scanMetadata(selectedDs.value);
-    Message.success(`扫描 [${selectedDs.value}] 完成：${res.syncedTables} 张表，${res.syncedColumns} 个字段`);
+    const diff = res?.diffSummary;
+    const diffHint = diff && diff.totalChanges > 0
+      ? `（捕获 ${diff.totalChanges} 处变更：+${diff.tablesAdded}/-${diff.tablesDropped} 表，+${diff.columnsAdded}/-${diff.columnsRemoved}/~${diff.columnsModified} 字段）`
+      : '（无结构漂移）';
+    Message.success(`扫描 [${selectedDs.value}] 完成：${res.syncedTables} 张表，${res.syncedColumns} 个字段${diffHint}`);
     await loadAll();
   } catch (e: any) {
     Message.error(e.message);
@@ -741,14 +1047,16 @@ async function scanSelected() {
   }
 }
 
-async function openDetailDrawer(record: any, tab: 'schema' | 'preview' | 'ddl' | 'dqc' = 'schema') {
+async function openDetailDrawer(record: any, tab: 'schema' | 'preview' | 'ddl' | 'dqc' | 'changes' = 'schema') {
   activeTable.value = record;
   detailTab.value = tab;
   columns.value = [];
   previewRows.value = [];
+  tableChanges.value = [];
   tableTotalRows.value = null;
   Object.keys(profileMap).forEach((k) => delete profileMap[k]);
   detailVisible.value = true;
+  loadActiveTableChanges();
 
   colsLoading.value = true;
   try {
@@ -816,6 +1124,8 @@ async function runDataProfiling() {
 function onDetailTabChange(key: string | number) {
   if (key === 'preview' && !previewRows.value.length) {
     loadTablePreview();
+  } else if (key === 'changes') {
+    loadActiveTableChanges();
   }
 }
 
@@ -1057,5 +1367,35 @@ onMounted(loadAll);
   background: var(--dmp-surface-subtle);
   border: 1px solid var(--dmp-border);
   margin-bottom: 14px;
+}
+.diff-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.diff-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.diff-kpi {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--dmp-border);
+  background: var(--dmp-surface-subtle);
+}
+.diff-kpi-label {
+  font-size: 11.5px;
+  color: var(--dmp-text-secondary);
+}
+.diff-kpi-val {
+  font-size: 18px;
+  font-weight: 700;
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
 }
 </style>

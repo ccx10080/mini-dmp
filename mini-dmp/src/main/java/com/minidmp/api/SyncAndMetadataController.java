@@ -37,6 +37,19 @@ public class SyncAndMetadataController {
         return ok(metadataService.scanDatasource(datasourceCode));
     }
 
+    @GetMapping("/metadata/diff/{datasourceCode}")
+    public Map<String, Object> previewSchemaDiff(@PathVariable String datasourceCode) {
+        return ok(metadataService.previewSchemaDiff(datasourceCode));
+    }
+
+    @GetMapping("/metadata/changes")
+    public Map<String, Object> listMetadataChanges(@RequestParam(required = false) String datasourceCode,
+                                                   @RequestParam(required = false) Long tableId,
+                                                   @RequestParam(required = false) String changeType,
+                                                   @RequestParam(defaultValue = "100") int limit) {
+        return ok(Map.of("items", metadataService.listMetadataChanges(datasourceCode, tableId, changeType, limit)));
+    }
+
     @GetMapping("/metadata/tables")
     public Map<String, Object> listTables(@RequestParam(required = false) String datasourceCode,
                                           @RequestParam(required = false) String layer) {

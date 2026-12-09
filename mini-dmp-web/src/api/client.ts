@@ -90,7 +90,29 @@ export const dmpApi = {
       body: JSON.stringify({ sql }),
     }),
 
-  scanMetadata: (code: string) => apiRequest(`/api/v1/metadata/scan/${code}`, { method: 'POST' }),
+  scanMetadata: (code: string) => apiRequest<any>(`/api/v1/metadata/scan/${encodeURIComponent(code)}`, { method: 'POST' }),
+  previewMetadataDiff: (code: string) =>
+    apiRequest<{
+      datasourceCode: string;
+      liveTableCount: number;
+      catalogTableCount: number;
+      tablesAdded: number;
+      tablesDropped: number;
+      columnsAdded: number;
+      columnsRemoved: number;
+      columnsModified: number;
+      totalChanges: number;
+      items: any[];
+    }>(`/api/v1/metadata/diff/${encodeURIComponent(code)}`),
+  listMetadataChanges: (params?: { datasourceCode?: string; tableId?: number; changeType?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.datasourceCode) qs.set('datasourceCode', params.datasourceCode);
+    if (params?.tableId !== undefined) qs.set('tableId', String(params.tableId));
+    if (params?.changeType) qs.set('changeType', params.changeType);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const s = qs.toString();
+    return apiRequest<{ items: any[] }>(`/api/v1/metadata/changes${s ? `?${s}` : ''}`);
+  },
   listTables: (layer?: string) =>
     apiRequest<{ items: any[] }>(`/api/v1/metadata/tables${layer ? `?layer=${layer}` : ''}`),
   listColumns: (tableId: number) => apiRequest<{ items: any[] }>(`/api/v1/metadata/tables/${tableId}/columns`),
@@ -146,6 +168,31 @@ export const dmpApi = {
     apiRequest('/api/v1/governance/lineage/register', { method: 'POST', body: JSON.stringify(body) }),
   traceImpact: (nodeId: string, direction: string, depth = 3) =>
     apiRequest(`/api/v1/governance/lineage/impact?nodeId=${encodeURIComponent(nodeId)}&direction=${direction}&depth=${depth}`),
+  listLineageColumns: (tableName?: string, keyword?: string) => {
+    const qs = new URLSearchParams();
+    if (tableName) qs.set('tableName', tableName);
+    if (keyword) qs.set('keyword', keyword);
+    const s = qs.toString();
+    return apiRequest<{ items: any[] }>(`/api/v1/governance/lineage/columns${s ? `?${s}` : ''}`);
+  },
+  analyzeColumnImpact: (columnId: string, direction = 'BOTH', depth = 4) =>
+    apiRequest<{
+      rootColumn: string;
+      rootTable: string;
+      columnName: string;
+      direction: string;
+      depth: number;
+      nodes: string[];
+      nodeDetails: any[];
+      edges: any[];
+      upstreamCount: number;
+      downstreamCount: number;
+      affectedTables: string[];
+      affectedColumns: string[];
+      affectedMetrics: any[];
+      affectedDqcRules: any[];
+      riskLevel: 'HIGH' | 'MEDIUM' | 'LOW';
+    }>(`/api/v1/governance/lineage/column-impact?columnId=${encodeURIComponent(columnId)}&direction=${direction}&depth=${depth}`),
   getMetricLineage: (metricCode: string, depth = 3) =>
     apiRequest(`/api/v1/catalog/metrics/${encodeURIComponent(metricCode)}/lineage?depth=${depth}`),
   listDqcRules: (tableId?: number) =>

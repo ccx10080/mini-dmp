@@ -49,6 +49,19 @@ public class GovernanceController {
         return ok(lineageService.traceImpact(nodeId, direction, depth));
     }
 
+    @GetMapping("/governance/lineage/columns")
+    public Map<String, Object> listLineageColumns(@RequestParam(required = false) String tableName,
+                                                  @RequestParam(required = false) String keyword) {
+        return ok(Map.of("items", lineageService.listLineageColumns(tableName, keyword)));
+    }
+
+    @GetMapping("/governance/lineage/column-impact")
+    public Map<String, Object> analyzeColumnImpact(@RequestParam String columnId,
+                                                   @RequestParam(defaultValue = "BOTH") String direction,
+                                                   @RequestParam(defaultValue = "4") int depth) {
+        return ok(lineageService.analyzeColumnImpact(columnId, direction, depth));
+    }
+
     @GetMapping("/catalog/metrics/{metricCode}/lineage")
     public Map<String, Object> metricLineage(@PathVariable String metricCode,
                                              @RequestParam(defaultValue = "3") int depth) {
