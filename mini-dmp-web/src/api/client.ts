@@ -10,9 +10,13 @@ export function getActiveEnv(): string {
   return saved === 'DEV' || saved === 'TEST' || saved === 'PROD' ? saved : 'PROD';
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000;
+const LONG_TASK_TIMEOUT_MS = 120_000;
+
 export async function apiRequest<T = any>(
   url: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -20,7 +24,20 @@ export async function apiRequest<T = any>(
     ...(options.headers as Record<string, string> | undefined),
   };
 
-  const resp = await fetch(url, { ...options, headers });
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let resp: Response;
+  try {
+    resp = await fetch(url, { ...options, headers, signal: options.signal ?? controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s），请稍后重试或检查后端任务状态`);
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+
   const text = await resp.text();
   let json: any;
   try {
@@ -71,11 +88,24 @@ export const dmpApi = {
   uploadJdbcDriver: async (file: File) => {
     const fd = new FormData();
     fd.append('file', file);
-    const resp = await fetch('/api/v1/datasources/drivers/upload', {
-      method: 'POST',
-      headers: { 'X-DMP-Env': getActiveEnv() },
-      body: fd,
-    });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 60_000);
+    let resp: Response;
+    try {
+      resp = await fetch('/api/v1/datasources/drivers/upload', {
+        method: 'POST',
+        headers: { 'X-DMP-Env': getActiveEnv() },
+        body: fd,
+        signal: controller.signal,
+      });
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('驱动上传超时（60s），请检查网络或文件大小');
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
     const json = await resp.json();
     if (!resp.ok || (json.code && json.code !== 'OK')) {
       throw new Error(json.message || `上传失败 (${resp.status})`);
@@ -90,7 +120,7 @@ export const dmpApi = {
       body: JSON.stringify({ sql }),
     }),
 
-  scanMetadata: (code: string) => apiRequest<any>(`/api/v1/metadata/scan/${encodeURIComponent(code)}`, { method: 'POST' }),
+  scanMetadata: (code: string) => apiRequest<any>(`/api/v1/metadata/scan/${encodeURIComponent(code)}`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
   previewMetadataDiff: (code: string) =>
     apiRequest<{
       datasourceCode: string;
@@ -242,19 +272,19 @@ export const dmpApi = {
   createBatchSyncTasks: (body: any) =>
     apiRequest<any>('/api/v1/integration/tasks/batch', { method: 'POST', body: JSON.stringify(body) }),
   runBatchSyncTasks: (body: { taskCodes?: string[]; batchGroup?: string; concurrency?: number }) =>
-    apiRequest<any>('/api/v1/integration/tasks/batch-run', { method: 'POST', body: JSON.stringify(body) }),
+    apiRequest<any>('/api/v1/integration/tasks/batch-run', { method: 'POST', body: JSON.stringify(body) }, LONG_TASK_TIMEOUT_MS),
   deleteBatchSyncTasks: (taskCodes: string[]) =>
     apiRequest<{ deletedCount: number; deletedTaskCodes: string[] }>('/api/v1/integration/tasks/batch-delete', {
       method: 'POST',
       body: JSON.stringify({ taskCodes }),
     }),
   deleteSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}`, { method: 'DELETE' }),
-  runSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}/run`, { method: 'POST' }),
+  runSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}/run`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
   resumeSyncTask: (code: string, runId?: string) =>
     apiRequest<any>(`/api/v1/integration/tasks/${encodeURIComponent(code)}/resume`, {
       method: 'POST',
       body: JSON.stringify(runId ? { runId } : {}),
-    }),
+    }, LONG_TASK_TIMEOUT_MS),
   listSyncCheckpoints: (params?: { taskCode?: string; runId?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.taskCode) qs.set('taskCode', params.taskCode);
@@ -285,7 +315,7 @@ export const dmpApi = {
   listWorkflows: () => apiRequest<{ items: any[] }>('/api/v1/workflows'),
   saveWorkflow: (body: any) => apiRequest('/api/v1/workflows', { method: 'POST', body: JSON.stringify(body) }),
   deleteWorkflow: (code: string) => apiRequest(`/api/v1/workflows/${encodeURIComponent(code)}`, { method: 'DELETE' }),
-  runWorkflow: (code: string) => apiRequest<any>(`/api/v1/workflows/${encodeURIComponent(code)}/run`, { method: 'POST' }),
+  runWorkflow: (code: string) => apiRequest<any>(`/api/v1/workflows/${encodeURIComponent(code)}/run`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
   listWorkflowInstances: (code: string) => apiRequest<{ items: any[] }>(`/api/v1/workflows/${encodeURIComponent(code)}/instances`),
 
   // 集群节点监控与负载保护
@@ -319,7 +349,7 @@ export const dmpApi = {
       { method: 'POST', body: JSON.stringify({ graph }) }
     ),
   runEtlTransform: (code: string) =>
-    apiRequest<any>(`/api/v1/etl/transforms/${encodeURIComponent(code)}/run`, { method: 'POST' }),
+    apiRequest<any>(`/api/v1/etl/transforms/${encodeURIComponent(code)}/run`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
   listEtlLogs: (transformCode?: string) =>
     apiRequest<{ items: any[] }>(
       `/api/v1/etl/logs${transformCode ? `?transformCode=${encodeURIComponent(transformCode)}` : ''}`
@@ -345,7 +375,7 @@ export const dmpApi = {
     apiRequest<any>(`/api/v1/workflows/${encodeURIComponent(code)}/backfill`, {
       method: 'POST',
       body: JSON.stringify(body),
-    }),
+    }, LONG_TASK_TIMEOUT_MS),
   listAlertChannels: () => apiRequest<{ items: any[] }>('/api/v1/alerts/channels'),
   saveAlertChannel: (body: any) =>
     apiRequest<any>('/api/v1/alerts/channels', { method: 'POST', body: JSON.stringify(body) }),
@@ -361,7 +391,7 @@ export const dmpApi = {
   deleteEtlMdiJob: (code: string) =>
     apiRequest<any>(`/api/v1/etl/mdi/${encodeURIComponent(code)}`, { method: 'DELETE' }),
   runEtlMdiJob: (code: string) =>
-    apiRequest<any>(`/api/v1/etl/mdi/${encodeURIComponent(code)}/run`, { method: 'POST' }),
+    apiRequest<any>(`/api/v1/etl/mdi/${encodeURIComponent(code)}/run`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
   // 多环境隔离与跨环境发布（DEV / TEST / PROD）
   listEnvironments: () => apiRequest<{ currentEnv: string; items: any[] }>('/api/v1/environments'),
   updateEnvironment: (envCode: string, body: any) =>
@@ -388,7 +418,7 @@ export const dmpApi = {
   stopCdcStream: (code: string) =>
     apiRequest<any>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/stop`, { method: 'POST' }),
   pollCdcStream: (code: string) =>
-    apiRequest<any>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/poll`, { method: 'POST' }),
+    apiRequest<any>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/poll`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
   resetCdcSnapshot: (code: string) =>
     apiRequest<any>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/reset-snapshot`, { method: 'POST' }),
   listCdcEvents: (code: string) =>
@@ -402,12 +432,12 @@ export const dmpApi = {
   deleteReconcileRule: (ruleCode: string) =>
     apiRequest<any>(`/api/v1/reconcile/rules/${encodeURIComponent(ruleCode)}`, { method: 'DELETE' }),
   runReconcileRule: (ruleCode: string) =>
-    apiRequest<any>(`/api/v1/reconcile/rules/${encodeURIComponent(ruleCode)}/run`, { method: 'POST' }),
+    apiRequest<any>(`/api/v1/reconcile/rules/${encodeURIComponent(ruleCode)}/run`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
   healReconcileRun: (runId: number, mode: 'AUTO' | 'PK_UPSERT' | 'SLICE_RELOAD' = 'AUTO') =>
     apiRequest<any>(`/api/v1/reconcile/runs/${runId}/heal`, {
       method: 'POST',
       body: JSON.stringify({ mode }),
-    }),
+    }, LONG_TASK_TIMEOUT_MS),
   listReconcileRuns: (limit = 30) =>
     apiRequest<{ items: any[] }>(`/api/v1/reconcile/runs?limit=${limit}`),
   injectReconcileDemoDiff: () =>

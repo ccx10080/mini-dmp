@@ -2,6 +2,7 @@ package com.minidmp.workflow;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.minidmp.common.DmpExecutorPools;
 import com.hazelcast.core.HazelcastInstance;
 import com.minidmp.cluster.DistributedTaskDispatcher;
 import com.minidmp.config.HazelcastConfig;
@@ -316,10 +317,9 @@ public class WorkflowDagEngine {
         java.util.concurrent.atomic.AtomicReference<String> workflowAffinityNodeId = new java.util.concurrent.atomic.AtomicReference<>(null);
 
         appendLog(logs, "启动流水线 [" + workflowCode + "]（触发=" + triggerType + "，业务日=" + bizDate + "，共 " + nodes.size() + " 节点，默认重试=" + wfMaxRetries + "次）");
-        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, Math.min(nodes.size(), 6)));
+        java.util.concurrent.Semaphore dagGate = new java.util.concurrent.Semaphore(Math.max(1, Math.min(nodes.size(), 6)));
+        ExecutorService pool = DmpExecutorPools.workflowDagPool();
         int layer = 1;
-
-        try {
             while (!remaining.isEmpty()) {
                 List<String> ready = remaining.stream().filter(id -> indegree.get(id) == 0).toList();
                 if (ready.isEmpty()) {
@@ -345,6 +345,8 @@ public class WorkflowDagEngine {
                     String preferredNodeId = localDuckDbAffinity ? workflowAffinityNodeId.get() : null;
 
                     futures.add(CompletableFuture.runAsync(() -> {
+                        dagGate.acquireUninterruptibly();
+                        try {
                         long t0 = System.currentTimeMillis();
                         int attempts = 0;
                         Exception lastEx = null;
@@ -395,6 +397,9 @@ public class WorkflowDagEngine {
                                 appendLog(logs, "[FAILED] " + str(node.get("title")) + " (重试耗尽共" + attempts + "次, " + cost + "ms): " + errMsg);
                             }
                         }
+                        } finally {
+                            dagGate.release();
+                        }
                     }, pool));
                 }
                 CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
@@ -406,9 +411,6 @@ public class WorkflowDagEngine {
                     }
                 }
             }
-        } finally {
-            pool.shutdownNow();
-        }
 
         long totalMs = System.currentTimeMillis() - startAll;
         String finalStatus = failedOrBlocked.isEmpty() ? "SUCCESS" : "FAILED";

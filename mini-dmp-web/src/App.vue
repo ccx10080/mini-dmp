@@ -151,26 +151,27 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue';
 import { Message } from '@arco-design/web-vue';
 import MiniDmpLogo from './components/MiniDmpLogo.vue';
 import EnvironmentDrawer from './components/EnvironmentDrawer.vue';
 import { getActiveEnv } from './api/client';
 import type { SavedDataApp } from './utils/dataAppsStore';
-import OverviewPlaygroundView from './views/OverviewPlaygroundView.vue';
-import DatasourcesView from './views/DatasourcesView.vue';
-import DataIntegrationView from './views/DataIntegrationView.vue';
-import WorkbenchView from './views/WorkbenchView.vue';
-import AdhocWorkbenchView from './views/AdhocWorkbenchView.vue';
-import ChineseReportView from './views/ChineseReportView.vue';
-import DataAppsView from './views/DataAppsView.vue';
-import AssetsView from './views/AssetsView.vue';
-import SchedulerView from './views/SchedulerView.vue';
-import DataModelsView from './views/DataModelsView.vue';
-import MetricsView from './views/MetricsView.vue';
-import LineageView from './views/LineageView.vue';
-import QualityView from './views/QualityView.vue';
-import SecurityView from './views/SecurityView.vue';
+
+const OverviewPlaygroundView = defineAsyncComponent(() => import('./views/OverviewPlaygroundView.vue'));
+const DatasourcesView = defineAsyncComponent(() => import('./views/DatasourcesView.vue'));
+const DataIntegrationView = defineAsyncComponent(() => import('./views/DataIntegrationView.vue'));
+const WorkbenchView = defineAsyncComponent(() => import('./views/WorkbenchView.vue'));
+const AdhocWorkbenchView = defineAsyncComponent(() => import('./views/AdhocWorkbenchView.vue'));
+const ChineseReportView = defineAsyncComponent(() => import('./views/ChineseReportView.vue'));
+const DataAppsView = defineAsyncComponent(() => import('./views/DataAppsView.vue'));
+const AssetsView = defineAsyncComponent(() => import('./views/AssetsView.vue'));
+const SchedulerView = defineAsyncComponent(() => import('./views/SchedulerView.vue'));
+const DataModelsView = defineAsyncComponent(() => import('./views/DataModelsView.vue'));
+const MetricsView = defineAsyncComponent(() => import('./views/MetricsView.vue'));
+const LineageView = defineAsyncComponent(() => import('./views/LineageView.vue'));
+const QualityView = defineAsyncComponent(() => import('./views/QualityView.vue'));
+const SecurityView = defineAsyncComponent(() => import('./views/SecurityView.vue'));
 
 const collapsed = ref(false);
 const validMenus = [

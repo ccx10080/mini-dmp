@@ -2,6 +2,7 @@ package com.minidmp.etl;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.minidmp.common.DmpExecutorPools;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -148,21 +149,27 @@ public class EtlMdiService {
                 "SELECT graph_json FROM dmp_etl_transform WHERE transform_code = ?", templateCode);
         String templateGraphJson = String.valueOf(templateRow.get("graph_json"));
 
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(parallelism, enabledMappings.size()));
+        int maxParallel = Math.max(1, Math.min(parallelism, enabledMappings.size()));
+        java.util.concurrent.Semaphore mdiGate = new java.util.concurrent.Semaphore(maxParallel);
+        ExecutorService pool = DmpExecutorPools.etlMdiPool();
         List<Map<String, Object>> itemResults = new ArrayList<>();
         try {
-            List<Callable<Map<String, Object>>> tasks = new ArrayList<>();
+            List<Future<Map<String, Object>>> futures = new ArrayList<>();
             for (Map<String, Object> mapping : enabledMappings) {
-                tasks.add(() -> runSingleInjection(mdiCode, templateCode, templateGraphJson, mapping));
+                futures.add(pool.submit(() -> {
+                    mdiGate.acquireUninterruptibly();
+                    try {
+                        return runSingleInjection(mdiCode, templateCode, templateGraphJson, mapping);
+                    } finally {
+                        mdiGate.release();
+                    }
+                }));
             }
-            List<Future<Map<String, Object>>> futures = pool.invokeAll(tasks);
             for (Future<Map<String, Object>> f : futures) {
                 itemResults.add(f.get());
             }
         } catch (Exception e) {
             throw new IllegalStateException("MDI 批量执行异常: " + e.getMessage(), e);
-        } finally {
-            pool.shutdownNow();
         }
 
         long totalMs = Math.max(1L, System.currentTimeMillis() - startAll);

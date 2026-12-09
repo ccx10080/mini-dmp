@@ -2,6 +2,7 @@ package com.minidmp.sync;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.minidmp.common.DmpExecutorPools;
 import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.model.DatasourceConfig;
 import com.minidmp.governance.DqcRuleEngine;
@@ -537,18 +538,22 @@ public class DataIntegrationService {
         }
 
         int threads = Math.min(resolvedCodes.size(), Math.max(1, Math.min(concurrency == null ? 2 : concurrency, 4)));
-        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        java.util.concurrent.Semaphore limiter = new java.util.concurrent.Semaphore(threads);
+        ExecutorService pool = DmpExecutorPools.syncBatchPool();
         List<Map<String, Object>> results = new ArrayList<>();
-        try {
-            List<CompletableFuture<Map<String, Object>>> futures = new ArrayList<>();
-            for (String code : resolvedCodes) {
-                futures.add(CompletableFuture.supplyAsync(() -> runSingleForBatch(code), pool));
-            }
-            for (CompletableFuture<Map<String, Object>> f : futures) {
-                results.add(f.join());
-            }
-        } finally {
-            pool.shutdownNow();
+        List<CompletableFuture<Map<String, Object>>> futures = new ArrayList<>();
+        for (String code : resolvedCodes) {
+            futures.add(CompletableFuture.supplyAsync(() -> {
+                limiter.acquireUninterruptibly();
+                try {
+                    return runSingleForBatch(code);
+                } finally {
+                    limiter.release();
+                }
+            }, pool));
+        }
+        for (CompletableFuture<Map<String, Object>> f : futures) {
+            results.add(f.join());
         }
 
         int successCount = 0;

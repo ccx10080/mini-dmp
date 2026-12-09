@@ -2,6 +2,7 @@ package com.minidmp.sync;
 
 import com.minidmp.cluster.ClusterMonitorService;
 import com.minidmp.cluster.TokenBucketRateLimiter;
+import com.minidmp.common.DmpExecutorPools;
 import com.minidmp.config.DuckDbConfig;
 import com.minidmp.datasource.model.DatasourceConfig;
 import org.duckdb.DuckDBAppender;
@@ -306,7 +307,8 @@ public class HighSpeedSyncEngine {
         TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(opts.maxRowsPerSec(), opts.maxBytesPerSec());
         Object duckWriteLock = new Object();
 
-        ExecutorService shardPool = Executors.newFixedThreadPool(workerThreads);
+        java.util.concurrent.Semaphore shardGate = new java.util.concurrent.Semaphore(workerThreads);
+        ExecutorService shardPool = DmpExecutorPools.syncShardPool();
         boolean swapped = false;
         try {
             final String resolvedUpsertSql = nativeUpsertSql;
@@ -316,6 +318,7 @@ public class HighSpeedSyncEngine {
             List<Future<?>> futures = new ArrayList<>();
             for (ShardSpec shard : pendingShards) {
                 futures.add(shardPool.submit(() -> {
+                    shardGate.acquireUninterruptibly();
                     try {
                         executeShardWithRetry(
                                 shard, srcEngine, srcCfg, tgtEngine, tgtCfg, writeTarget,
@@ -328,6 +331,8 @@ public class HighSpeedSyncEngine {
                                 totalRetryCounter, completedShardCounter, dirtySamples, maxWatermark);
                     } catch (Throwable t) {
                         firstError.compareAndSet(null, t);
+                    } finally {
+                        shardGate.release();
                     }
                 }));
             }
@@ -365,9 +370,6 @@ public class HighSpeedSyncEngine {
             }
             if (t instanceof Exception ex) throw ex;
             throw new IllegalStateException(t.getMessage(), t);
-        } finally {
-            shardPool.shutdownNow();
-            shardPool.awaitTermination(5, TimeUnit.SECONDS);
         }
 
         long costMs = Math.max(1L, System.currentTimeMillis() - startMs);
