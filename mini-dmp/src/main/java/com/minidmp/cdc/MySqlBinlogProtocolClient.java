@@ -202,7 +202,7 @@ public class MySqlBinlogProtocolClient {
             sendBinlogDump(out, startPos.file(), startPos.position(), (int) serverId, BINLOG_DUMP_NON_BLOCK);
 
             List<CdcEvent> captured = new ArrayList<>();
-            while (captured.size() < maxEvents) {
+            while (captured.size() < maxEvents || decoder.isAwaitingRowsForTableMap()) {
                 byte[] packet = readPacket(in);
                 if (packet == null || packet.length == 0) {
                     break;
@@ -224,7 +224,7 @@ public class MySqlBinlogProtocolClient {
                     }
                 }
             }
-            return new BinlogPollResult(captured, decoder.getCurrentPosition());
+            return new BinlogPollResult(captured, decoder.getSafePosition());
         }
     }
 
@@ -415,12 +415,15 @@ public class MySqlBinlogProtocolClient {
         out.flush();
     }
 
-    private static boolean readFully(InputStream in, byte[] dst, int off, int len) throws IOException {
+    static boolean readFully(InputStream in, byte[] dst, int off, int len) throws IOException {
         int read = 0;
         while (read < len) {
             int n = in.read(dst, off + read, len - read);
             if (n < 0) {
-                return read != 0 && false;
+                if (read == 0) {
+                    return false; // 包边界干净 EOF
+                }
+                throw new EOFException("MySQL 数据包读取中断（已读 " + read + "/" + len + " 字节）");
             }
             read += n;
         }
@@ -498,6 +501,9 @@ public class MySqlBinlogProtocolClient {
 
         private String currentFile;
         private long currentPos;
+        private String safeFile;
+        private long safePos;
+        private boolean awaitingRowsForTableMap = false;
         private int checksumLength = 0; // 0 = NONE, 4 = CRC32
 
         public BinlogEventDecoder(String targetSchema,
@@ -512,10 +518,23 @@ public class MySqlBinlogProtocolClient {
             this.columnNames = columnNames == null ? List.of() : columnNames;
             this.currentFile = initialFile == null ? "" : initialFile;
             this.currentPos = Math.max(4L, initialPos);
+            this.safeFile = this.currentFile;
+            this.safePos = this.currentPos;
         }
 
         public BinlogPosition getCurrentPosition() {
             return new BinlogPosition(currentFile, currentPos);
+        }
+
+        /**
+         * 返回安全可持久化的位点：若刚解码 TABLE_MAP_EVENT 但尚未读到后续 ROWS_EVENT，不越过 TABLE_MAP 推进，防止下次重连丢失表映射。
+         */
+        public BinlogPosition getSafePosition() {
+            return new BinlogPosition(safeFile, safePos);
+        }
+
+        public boolean isAwaitingRowsForTableMap() {
+            return awaitingRowsForTableMap;
         }
 
         public void setChecksumLength(int checksumLength) {
@@ -562,20 +581,50 @@ public class MySqlBinlogProtocolClient {
             return switch (eventType) {
                 case ROTATE_EVENT -> {
                     decodeRotate(body);
+                    this.awaitingRowsForTableMap = false;
+                    this.safeFile = this.currentFile;
+                    this.safePos = this.currentPos;
                     yield List.of();
                 }
                 case TABLE_MAP_EVENT -> {
                     decodeTableMap(body);
+                    this.awaitingRowsForTableMap = true;
                     yield List.of();
                 }
-                case WRITE_ROWS_EVENT_V1, WRITE_ROWS_EVENT_V2 ->
-                        decodeRowsEvent(body, "INSERT", eventType == WRITE_ROWS_EVENT_V2, timestamp);
-                case UPDATE_ROWS_EVENT_V1, UPDATE_ROWS_EVENT_V2 ->
-                        decodeRowsEvent(body, "UPDATE", eventType == UPDATE_ROWS_EVENT_V2, timestamp);
-                case DELETE_ROWS_EVENT_V1, DELETE_ROWS_EVENT_V2 ->
-                        decodeRowsEvent(body, "DELETE", eventType == DELETE_ROWS_EVENT_V2, timestamp);
-                case XID_EVENT -> List.of();
-                default -> List.of();
+                case WRITE_ROWS_EVENT_V1, WRITE_ROWS_EVENT_V2 -> {
+                    List<CdcEvent> evs = decodeRowsEvent(body, "INSERT", eventType == WRITE_ROWS_EVENT_V2, timestamp);
+                    this.awaitingRowsForTableMap = false;
+                    this.safeFile = this.currentFile;
+                    this.safePos = this.currentPos;
+                    yield evs;
+                }
+                case UPDATE_ROWS_EVENT_V1, UPDATE_ROWS_EVENT_V2 -> {
+                    List<CdcEvent> evs = decodeRowsEvent(body, "UPDATE", eventType == UPDATE_ROWS_EVENT_V2, timestamp);
+                    this.awaitingRowsForTableMap = false;
+                    this.safeFile = this.currentFile;
+                    this.safePos = this.currentPos;
+                    yield evs;
+                }
+                case DELETE_ROWS_EVENT_V1, DELETE_ROWS_EVENT_V2 -> {
+                    List<CdcEvent> evs = decodeRowsEvent(body, "DELETE", eventType == DELETE_ROWS_EVENT_V2, timestamp);
+                    this.awaitingRowsForTableMap = false;
+                    this.safeFile = this.currentFile;
+                    this.safePos = this.currentPos;
+                    yield evs;
+                }
+                case XID_EVENT -> {
+                    this.awaitingRowsForTableMap = false;
+                    this.safeFile = this.currentFile;
+                    this.safePos = this.currentPos;
+                    yield List.of();
+                }
+                default -> {
+                    if (!this.awaitingRowsForTableMap) {
+                        this.safeFile = this.currentFile;
+                        this.safePos = this.currentPos;
+                    }
+                    yield List.of();
+                }
             };
         }
 

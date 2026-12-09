@@ -216,6 +216,9 @@ public class DataIntegrationService {
         String schemaEvolution = (req.getSchemaEvolution() == null || req.getSchemaEvolution().isBlank())
                 ? "ADD_COLUMN" : req.getSchemaEvolution().trim().toUpperCase();
         long watermarkLookbackSec = req.getWatermarkLookbackSec() == null ? 0L : Math.max(0L, req.getWatermarkLookbackSec());
+        if (watermarkLookbackSec > 0 && "APPEND".equalsIgnoreCase(req.getSyncMode())) {
+            throw new IllegalArgumentException("启用水位线回溯窗口（watermarkLookbackSec > 0）会重读重叠区间数据，请将同步模式设为 UPSERT 以确保幂等去重");
+        }
         int maxRetries = req.getMaxRetries() == null ? 2 : Math.max(0, Math.min(req.getMaxRetries(), 5));
         long retryBackoffMs = req.getRetryBackoffMs() == null ? 500L : Math.max(0L, Math.min(req.getRetryBackoffMs(), 30000L));
 

@@ -40,6 +40,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -61,6 +62,8 @@ public class CdcEngineService {
     private static final Pattern INSERT_PATTERN = Pattern.compile("(?i)insert\\s+into\\s+[^\\(]+\\(([^)]+)\\)\\s*values\\s*\\((.+)\\)");
     private static final Pattern UPDATE_SET_PATTERN = Pattern.compile("(?i)set\\s+(.+?)\\s+where\\s+(.+)");
     private static final Pattern WHERE_KV_PATTERN = Pattern.compile("(?i)\"?([A-Za-z0-9_]+)\"?\\s*=\\s*('([^']*)'|([0-9.\\-]+))");
+    private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
+    private static final Pattern SAFE_TABLE = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?$");
     private static final long ALERT_COOLDOWN_MS = 5 * 60 * 1000L;
 
     private final JdbcTemplate metaJdbc;
@@ -75,6 +78,7 @@ public class CdcEngineService {
 
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(4);
     private final Map<String, ScheduledFuture<?>> activeJobs = new ConcurrentHashMap<>();
+    private final Map<String, ReentrantLock> streamLocks = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> simSeq = new ConcurrentHashMap<>();
     private final Map<String, List<String>> mysqlColumnCache = new ConcurrentHashMap<>();
     private final Map<String, Long> lastAlertSentAt = new ConcurrentHashMap<>();
@@ -84,7 +88,11 @@ public class CdcEngineService {
 
     public record CdcEvent(String opType, String offsetPos, String pkValue, Map<String, Object> row) {}
 
-    public record LogPollBatch(List<CdcEvent> events, String nextOffset) {}
+    public record LogPollBatch(List<CdcEvent> events, String nextOffset, boolean alreadyPersisted) {
+        public LogPollBatch(List<CdcEvent> events, String nextOffset) {
+            this(events, nextOffset, false);
+        }
+    }
 
     public interface LogCaptureAdapter {
         String anchorPosition(Map<String, Object> stream, Connection snapshotConn) throws Exception;
@@ -256,6 +264,24 @@ public class CdcEngineService {
         if (code.isBlank() || name.isBlank() || table.isBlank() || targetTable.isBlank()) {
             throw new IllegalArgumentException("streamCode、streamName、sourceTable 与 targetTable 不能为空");
         }
+        if (!schema.isBlank() && !SAFE_IDENT.matcher(schema).matches()) {
+            throw new IllegalArgumentException("非法的 sourceSchema 标识符: " + schema);
+        }
+        if (!SAFE_IDENT.matcher(table).matches()) {
+            throw new IllegalArgumentException("非法的 sourceTable 标识符: " + table);
+        }
+        if (!SAFE_IDENT.matcher(pkCol).matches()) {
+            throw new IllegalArgumentException("非法的 primaryKeyCol 标识符: " + pkCol);
+        }
+        if (!SAFE_TABLE.matcher(targetTable).matches()) {
+            throw new IllegalArgumentException("非法的 targetTable 标识符: " + targetTable);
+        }
+        if (!slotName.isBlank() && !SAFE_IDENT.matcher(slotName).matches()) {
+            throw new IllegalArgumentException("非法的 slotName 标识符: " + slotName);
+        }
+        if (!pubName.isBlank() && !SAFE_IDENT.matcher(pubName).matches()) {
+            throw new IllegalArgumentException("非法的 publicationName 标识符: " + pubName);
+        }
 
         mysqlColumnCache.remove(code);
         List<Long> exists = metaJdbc.queryForList("SELECT id FROM dmp_cdc_stream WHERE stream_code = ?", Long.class, code);
@@ -292,6 +318,7 @@ public class CdcEngineService {
     public void deleteStream(String streamCode) {
         stopStream(streamCode);
         mysqlColumnCache.remove(streamCode);
+        streamLocks.remove(streamCode);
         metaJdbc.update("DELETE FROM dmp_cdc_event_log WHERE stream_code = ?", streamCode);
         metaJdbc.update("DELETE FROM dmp_cdc_stream WHERE stream_code = ?", streamCode);
     }
@@ -337,89 +364,103 @@ public class CdcEngineService {
      * 2. 随后从最新持久化位点（刚完成快照时即锚定位点）无缝拉取增量日志事件并幂等合并到目标 DuckDB ODS 表
      */
     public Map<String, Object> pollOnce(String streamCode) {
-        long t0 = System.currentTimeMillis();
-        Map<String, Object> s = metaJdbc.queryForMap("SELECT * FROM dmp_cdc_stream WHERE stream_code = ?", streamCode);
-        String sourceType = str(s.get("source_type")).toUpperCase();
-        String pkCol = str(s.get("primary_key_col"));
-        String rawTarget = str(s.get("target_table"));
-        String snapshotMode = str(s.getOrDefault("snapshot_mode", "INITIAL")).toUpperCase();
-        String snapshotStatus = str(s.getOrDefault("snapshot_status", "PENDING")).toUpperCase();
-
-        String activeEnv = EnvironmentContext.currentEnv();
-        String prefix = str(environmentService.getEnvironment(activeEnv).get("schema_prefix"));
-        String resolvedTarget = prefix.isBlank() ? rawTarget : EnvironmentService.applySchemaPrefix(rawTarget, prefix);
-
-        // 阶段一 + 阶段二：首次全量快照（先锚定日志位点，再一致性全表扫描写入 DuckDB）
-        long snapRows = 0;
-        String anchorOffset = str(s.get("snapshot_anchor_offset"));
-        boolean snapshotExecutedNow = false;
-        if ("INITIAL".equals(snapshotMode)
-                && !"ORACLE_SIMULATOR".equals(sourceType)
-                && ("PENDING".equals(snapshotStatus) || "FAILED".equals(snapshotStatus))) {
-            SnapshotResult snapRes = executeInitialSnapshot(s, resolvedTarget);
-            snapRows = snapRes.rowCount();
-            anchorOffset = snapRes.anchorOffset();
-            snapshotExecutedNow = true;
-            // 刷新元数据记录，此时 last_offset 已被更新为 anchorOffset
-            s = metaJdbc.queryForMap("SELECT * FROM dmp_cdc_stream WHERE stream_code = ?", streamCode);
+        ReentrantLock lock = streamLocks.computeIfAbsent(streamCode, k -> new ReentrantLock());
+        if (!lock.tryLock()) {
+            return Map.of(
+                    "streamCode", streamCode,
+                    "skipped", true,
+                    "message", "CDC 通道正在执行上一轮拉取，已跳过并发重叠调度"
+            );
         }
+        try {
+            long t0 = System.currentTimeMillis();
+            Map<String, Object> s = metaJdbc.queryForMap("SELECT * FROM dmp_cdc_stream WHERE stream_code = ?", streamCode);
+            String sourceType = str(s.get("source_type")).toUpperCase();
+            String pkCol = str(s.get("primary_key_col"));
+            String rawTarget = str(s.get("target_table"));
+            String snapshotMode = str(s.getOrDefault("snapshot_mode", "INITIAL")).toUpperCase();
+            String snapshotStatus = str(s.getOrDefault("snapshot_status", "PENDING")).toUpperCase();
 
-        // 阶段三：从 last_offset（刚完成快照时即为 anchorOffset）无缝衔接真日志增量捕获
-        String lastOffset = str(s.get("last_offset"));
-        LogPollBatch batch = fetchIncrementalBatch(s, lastOffset);
-        List<CdcEvent> events = batch.events();
-        String newOffset = (batch.nextOffset() == null || batch.nextOffset().isBlank()) ? lastOffset : batch.nextOffset();
+            String activeEnv = EnvironmentContext.currentEnv();
+            String prefix = str(environmentService.getEnvironment(activeEnv).get("schema_prefix"));
+            String resolvedTarget = prefix.isBlank() ? rawTarget : EnvironmentService.applySchemaPrefix(rawTarget, prefix);
 
-        long ins = 0, upd = 0, del = 0;
-        if (!events.isEmpty()) {
-            applyEventsToDuckDb(resolvedTarget, pkCol, events);
-            for (CdcEvent ev : events) {
-                switch (ev.opType()) {
-                    case "INSERT" -> ins++;
-                    case "UPDATE" -> upd++;
-                    case "DELETE" -> del++;
-                }
-                if (ev.offsetPos() != null && !ev.offsetPos().isBlank()) {
-                    newOffset = ev.offsetPos();
-                }
-                metaJdbc.update(
-                        "INSERT INTO dmp_cdc_event_log (stream_code, op_type, offset_pos, pk_value, payload_json) VALUES (?, ?, ?, ?, ?)",
-                        streamCode, ev.opType(), ev.offsetPos(), ev.pkValue(), toJson(ev.row()));
+            // 阶段一 + 阶段二：首次全量快照（先锚定日志位点，再一致性全表扫描写入 DuckDB）
+            long snapRows = 0;
+            String anchorOffset = str(s.get("snapshot_anchor_offset"));
+            boolean snapshotExecutedNow = false;
+            if ("INITIAL".equals(snapshotMode)
+                    && !"ORACLE_SIMULATOR".equals(sourceType)
+                    && ("PENDING".equals(snapshotStatus) || "FAILED".equals(snapshotStatus))) {
+                SnapshotResult snapRes = executeInitialSnapshot(s, resolvedTarget);
+                snapRows = snapRes.rowCount();
+                anchorOffset = snapRes.anchorOffset();
+                snapshotExecutedNow = true;
+                // 刷新元数据记录，此时 last_offset 已被更新为 anchorOffset
+                s = metaJdbc.queryForMap("SELECT * FROM dmp_cdc_stream WHERE stream_code = ?", streamCode);
             }
-            // 保留最近 200 条事件明细防止 H2 膨胀
+
+            // 阶段三：从 last_offset（刚完成快照时即为 anchorOffset）无缝衔接真日志增量捕获
+            String lastOffset = str(s.get("last_offset"));
+            LogPollBatch batch = fetchIncrementalBatch(s, lastOffset, resolvedTarget);
+            List<CdcEvent> events = batch.events();
+            String newOffset = (batch.nextOffset() == null || batch.nextOffset().isBlank()) ? lastOffset : batch.nextOffset();
+
+            long ins = 0, upd = 0, del = 0;
+            if (!events.isEmpty()) {
+                if (!batch.alreadyPersisted()) {
+                    applyEventsToDuckDb(resolvedTarget, pkCol, events);
+                }
+                for (CdcEvent ev : events) {
+                    switch (ev.opType()) {
+                        case "INSERT" -> ins++;
+                        case "UPDATE" -> upd++;
+                        case "DELETE" -> del++;
+                    }
+                    if (ev.offsetPos() != null && !ev.offsetPos().isBlank()) {
+                        newOffset = ev.offsetPos();
+                    }
+                    metaJdbc.update(
+                            "INSERT INTO dmp_cdc_event_log (stream_code, op_type, offset_pos, pk_value, payload_json) VALUES (?, ?, ?, ?, ?)",
+                            streamCode, ev.opType(), ev.offsetPos(), ev.pkValue(), toJson(ev.row()));
+                }
+                // 保留最近 200 条事件明细防止 H2 膨胀
+                metaJdbc.update(
+                        "DELETE FROM dmp_cdc_event_log WHERE stream_code = ? AND id NOT IN " +
+                        "(SELECT id FROM (SELECT id FROM dmp_cdc_event_log WHERE stream_code = ? ORDER BY id DESC LIMIT 200) _t)",
+                        streamCode, streamCode);
+            }
+
+            long lagMs = Math.max(1L, System.currentTimeMillis() - t0);
+            String msg = snapshotExecutedNow
+                    ? String.format("[%s] 首次快照 %d 行（锚点 %s）+ 增量衔接 %d 条 (I:%d U:%d D:%d) → %s",
+                            activeEnv, snapRows, anchorOffset, events.size(), ins, upd, del, resolvedTarget)
+                    : String.format("[%s] 捕获 %d 条变更 (I:%d U:%d D:%d) | 位点 %s → %s",
+                            activeEnv, events.size(), ins, upd, del, newOffset, resolvedTarget);
+
             metaJdbc.update(
-                    "DELETE FROM dmp_cdc_event_log WHERE stream_code = ? AND id NOT IN " +
-                    "(SELECT id FROM (SELECT id FROM dmp_cdc_event_log WHERE stream_code = ? ORDER BY id DESC LIMIT 200) _t)",
-                    streamCode, streamCode);
+                    "UPDATE dmp_cdc_stream SET last_offset=?, total_inserts=total_inserts+?, total_updates=total_updates+?, " +
+                    "total_deletes=total_deletes+?, last_lag_ms=?, last_message=?, updated_at=CURRENT_TIMESTAMP WHERE stream_code=?",
+                    newOffset, ins, upd, del, lagMs, truncate(msg, 500), streamCode);
+
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("streamCode", streamCode);
+            res.put("envCode", activeEnv);
+            res.put("targetTable", resolvedTarget);
+            res.put("snapshotExecuted", snapshotExecutedNow);
+            res.put("snapshotRows", snapRows);
+            res.put("snapshotAnchorOffset", anchorOffset);
+            res.put("capturedCount", events.size());
+            res.put("inserts", ins);
+            res.put("updates", upd);
+            res.put("deletes", del);
+            res.put("newOffset", newOffset);
+            res.put("lagMs", lagMs);
+            res.put("message", msg);
+            return res;
+        } finally {
+            lock.unlock();
         }
-
-        long lagMs = Math.max(1L, System.currentTimeMillis() - t0);
-        String msg = snapshotExecutedNow
-                ? String.format("[%s] 首次快照 %d 行（锚点 %s）+ 增量衔接 %d 条 (I:%d U:%d D:%d) → %s",
-                        activeEnv, snapRows, anchorOffset, events.size(), ins, upd, del, resolvedTarget)
-                : String.format("[%s] 捕获 %d 条变更 (I:%d U:%d D:%d) | 位点 %s → %s",
-                        activeEnv, events.size(), ins, upd, del, newOffset, resolvedTarget);
-
-        metaJdbc.update(
-                "UPDATE dmp_cdc_stream SET last_offset=?, total_inserts=total_inserts+?, total_updates=total_updates+?, " +
-                "total_deletes=total_deletes+?, last_lag_ms=?, last_message=?, updated_at=CURRENT_TIMESTAMP WHERE stream_code=?",
-                newOffset, ins, upd, del, lagMs, truncate(msg, 500), streamCode);
-
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("streamCode", streamCode);
-        res.put("envCode", activeEnv);
-        res.put("targetTable", resolvedTarget);
-        res.put("snapshotExecuted", snapshotExecutedNow);
-        res.put("snapshotRows", snapRows);
-        res.put("snapshotAnchorOffset", anchorOffset);
-        res.put("capturedCount", events.size());
-        res.put("inserts", ins);
-        res.put("updates", upd);
-        res.put("deletes", del);
-        res.put("newOffset", newOffset);
-        res.put("lagMs", lagMs);
-        res.put("message", msg);
-        return res;
     }
 
     private record SnapshotResult(long rowCount, String anchorOffset) {}
@@ -540,10 +581,11 @@ public class CdcEngineService {
         }
         return switch (sourceType) {
             case "MYSQL_BINLOG" -> {
+                // 先记录当前 Binlog 位点，再开启一致性快照事务：保证锚定位点 <= 快照视图（无锁零漏数，极窄窗口重叠变更靠主键 UPSERT 幂等合并）
+                BinlogPosition pos = mysqlBinlogClient.queryCurrentPosition(conn);
                 try (Statement st = conn.createStatement()) {
                     st.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT");
                 }
-                BinlogPosition pos = mysqlBinlogClient.queryCurrentPosition(conn);
                 yield pos.format();
             }
             case "PG_LOGICAL" -> {
@@ -564,7 +606,7 @@ public class CdcEngineService {
         };
     }
 
-    private LogPollBatch fetchIncrementalBatch(Map<String, Object> stream, String lastOffset) {
+    private LogPollBatch fetchIncrementalBatch(Map<String, Object> stream, String lastOffset, String resolvedTarget) {
         if (customLogAdapter != null) {
             try {
                 return customLogAdapter.pollIncremental(stream, lastOffset);
@@ -582,7 +624,7 @@ public class CdcEngineService {
         return switch (sourceType) {
             case "MYSQL_BINLOG" -> pollMySqlBinlog(streamCode, dsCode, schema, table, pkCol, lastOffset,
                     stream.get("server_id") instanceof Number n ? n.longValue() : 100861L);
-            case "PG_LOGICAL" -> pollPgLogical(dsCode, schema, table, pkCol,
+            case "PG_LOGICAL" -> pollPgLogical(dsCode, schema, table, pkCol, resolvedTarget,
                     str(stream.get("slot_name")), str(stream.get("publication_name")), str(stream.get("plugin_name")), lastOffset);
             case "ORACLE_LOGMINER" -> {
                 List<CdcEvent> evs = pollOracleLogMiner(dsCode, schema, table, pkCol, lastOffset);
@@ -642,12 +684,14 @@ public class CdcEngineService {
     /**
      * 真实 PostgreSQL 逻辑复制 WAL 日志捕获：
      * 1. 自动确保 Publication 与 Logical Replication Slot 就绪
-     * 2. 通过 PGConnection.getReplicationAPI() 消费 pgoutput / test_decoding 流并反馈 LSN
+     * 2. 通过 PGConnection.getReplicationAPI() 消费 pgoutput / test_decoding 流，
+     *    先通过 committer 原子落盘 DuckDB，确认成功后再向 PG 反馈 LSN，保证至少一次投递
      */
     private LogPollBatch pollPgLogical(String dsCode,
                                        String schema,
                                        String table,
                                        String pkCol,
+                                       String resolvedTarget,
                                        String slotName,
                                        String pubName,
                                        String pluginName,
@@ -661,8 +705,13 @@ public class CdcEngineService {
                 }
             }
             PgPollResult res = pgLogicalClient.pollLogicalWal(
-                    cfg, schema, table, pkCol, slotName, pubName, pluginName, startLsn, 500, 1500);
-            return new LogPollBatch(res.events(), res.nextLsn());
+                    cfg, schema, table, pkCol, slotName, pubName, pluginName, startLsn, 500, 1500,
+                    (evs, nextLsn) -> {
+                        if (!evs.isEmpty()) {
+                            applyEventsToDuckDb(resolvedTarget, pkCol, evs);
+                        }
+                    });
+            return new LogPollBatch(res.events(), res.nextLsn(), true);
         } catch (Exception e) {
             throw new IllegalStateException("PostgreSQL 逻辑复制捕获失败（请确认 wal_level=logical 且账号具有 REPLICATION 权限）: " + e.getMessage(), e);
         }
@@ -944,72 +993,105 @@ public class CdcEngineService {
      */
     private void applyEventsToDuckDb(String targetTable, String pkCol, List<CdcEvent> events) {
         String pkLower = pkCol.toLowerCase();
+        if (!SAFE_TABLE.matcher(targetTable).matches() || !SAFE_IDENT.matcher(pkLower).matches()) {
+            throw new IllegalArgumentException("非法的目标表或主键标识符: " + targetTable + " / " + pkCol);
+        }
         Map<String, Object> sampleRow = events.stream()
                 .filter(e -> !"DELETE".equals(e.opType()) && !e.row().isEmpty())
                 .map(CdcEvent::row)
                 .findFirst()
                 .orElse(null);
 
-        try (Connection conn = duckDbConfig.openConnection();
-             Statement stmt = conn.createStatement()) {
-            if (targetTable.contains(".")) {
-                stmt.execute("CREATE SCHEMA IF NOT EXISTS " + targetTable.substring(0, targetTable.indexOf('.')));
-            }
-            if (sampleRow != null) {
-                List<String> cols = new ArrayList<>(sampleRow.keySet());
-                List<String> defs = new ArrayList<>();
-                for (String c : cols) {
-                    String def = c + " " + inferSqlType(sampleRow.get(c));
-                    if (c.equalsIgnoreCase(pkLower)) def += " PRIMARY KEY";
-                    defs.add(def);
+        try (Connection conn = duckDbConfig.openConnection()) {
+            boolean origAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+            try (Statement stmt = conn.createStatement()) {
+                if (targetTable.contains(".")) {
+                    stmt.execute("CREATE SCHEMA IF NOT EXISTS " + targetTable.substring(0, targetTable.indexOf('.')));
                 }
-                stmt.execute("CREATE TABLE IF NOT EXISTS " + targetTable + " (" + String.join(", ", defs) + ")");
-
-                // 自动补齐增量事件中新增的列（Schema 演进兼容）
-                Set<String> existingCols = new LinkedHashSet<>();
-                try (ResultSet rs = stmt.executeQuery("DESCRIBE " + targetTable)) {
-                    while (rs.next()) {
-                        existingCols.add(rs.getString(1).toLowerCase());
+                if (sampleRow != null) {
+                    List<String> cols = new ArrayList<>(sampleRow.keySet());
+                    List<String> defs = new ArrayList<>();
+                    for (String c : cols) {
+                        if (!SAFE_IDENT.matcher(c).matches()) {
+                            throw new IllegalArgumentException("非法的列名标识符: " + c);
+                        }
+                        String def = c + " " + inferSqlType(sampleRow.get(c));
+                        if (c.equalsIgnoreCase(pkLower)) def += " PRIMARY KEY";
+                        defs.add(def);
                     }
-                } catch (SQLException ignored) {
-                }
-                if (!existingCols.isEmpty()) {
-                    for (CdcEvent ev : events) {
-                        if ("DELETE".equals(ev.opType())) continue;
-                        for (Map.Entry<String, Object> entry : ev.row().entrySet()) {
-                            String cLower = entry.getKey().toLowerCase();
-                            if (!existingCols.contains(cLower)) {
-                                stmt.execute("ALTER TABLE " + targetTable + " ADD COLUMN " + cLower + " " + inferSqlType(entry.getValue()));
-                                existingCols.add(cLower);
+                    stmt.execute("CREATE TABLE IF NOT EXISTS " + targetTable + " (" + String.join(", ", defs) + ")");
+
+                    // 自动补齐增量事件中新增的列（Schema 演进兼容）
+                    Set<String> existingCols = new LinkedHashSet<>();
+                    try (ResultSet rs = stmt.executeQuery("DESCRIBE " + targetTable)) {
+                        while (rs.next()) {
+                            existingCols.add(rs.getString(1).toLowerCase());
+                        }
+                    } catch (SQLException ignored) {
+                    }
+                    if (!existingCols.isEmpty()) {
+                        for (CdcEvent ev : events) {
+                            if ("DELETE".equals(ev.opType())) continue;
+                            for (Map.Entry<String, Object> entry : ev.row().entrySet()) {
+                                String cLower = entry.getKey().toLowerCase();
+                                if (!SAFE_IDENT.matcher(cLower).matches()) {
+                                    throw new IllegalArgumentException("非法的列名标识符: " + cLower);
+                                }
+                                if (!existingCols.contains(cLower)) {
+                                    stmt.execute("ALTER TABLE " + targetTable + " ADD COLUMN " + cLower + " " + inferSqlType(entry.getValue()));
+                                    existingCols.add(cLower);
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            for (CdcEvent ev : events) {
-                if ("DELETE".equals(ev.opType())) {
-                    Object deleteKey = ev.row().containsKey(pkLower) ? ev.row().get(pkLower) : ev.pkValue();
-                    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM " + targetTable + " WHERE " + pkLower + " = ?")) {
-                        ps.setObject(1, deleteKey);
-                        ps.executeUpdate();
-                    } catch (SQLException ignored) {
-                    }
-                } else {
-                    List<String> cols = new ArrayList<>(ev.row().keySet());
-                    String placeholders = String.join(", ", cols.stream().map(c -> "?").toList());
-                    List<String> nonPk = cols.stream().filter(c -> !c.equalsIgnoreCase(pkLower)).toList();
-                    String sql = "INSERT INTO " + targetTable + " (" + String.join(", ", cols) + ") VALUES (" + placeholders + ")";
-                    if (!nonPk.isEmpty()) {
-                        String updates = String.join(", ", nonPk.stream().map(c -> c + " = EXCLUDED." + c).toList());
-                        sql += " ON CONFLICT (" + pkLower + ") DO UPDATE SET " + updates;
-                    }
-                    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                        for (int i = 0; i < cols.size(); i++) {
-                            ps.setObject(i + 1, ev.row().get(cols.get(i)));
+                for (CdcEvent ev : events) {
+                    if ("DELETE".equals(ev.opType())) {
+                        Object deleteKey = ev.row().containsKey(pkLower) ? ev.row().get(pkLower) : ev.pkValue();
+                        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM " + targetTable + " WHERE " + pkLower + " = ?")) {
+                            ps.setObject(1, deleteKey);
+                            ps.executeUpdate();
+                        } catch (SQLException e) {
+                            String err = e.getMessage() == null ? "" : e.getMessage().toLowerCase();
+                            if (!(err.contains("does not exist") || err.contains("catalog"))) {
+                                throw e;
+                            }
                         }
-                        ps.executeUpdate();
+                    } else {
+                        List<String> cols = new ArrayList<>(ev.row().keySet());
+                        for (String c : cols) {
+                            if (!SAFE_IDENT.matcher(c).matches()) {
+                                throw new IllegalArgumentException("非法的列名标识符: " + c);
+                            }
+                        }
+                        String placeholders = String.join(", ", cols.stream().map(c -> "?").toList());
+                        List<String> nonPk = cols.stream().filter(c -> !c.equalsIgnoreCase(pkLower)).toList();
+                        String sql = "INSERT INTO " + targetTable + " (" + String.join(", ", cols) + ") VALUES (" + placeholders + ")";
+                        if (!nonPk.isEmpty()) {
+                            String updates = String.join(", ", nonPk.stream().map(c -> c + " = EXCLUDED." + c).toList());
+                            sql += " ON CONFLICT (" + pkLower + ") DO UPDATE SET " + updates;
+                        }
+                        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                            for (int i = 0; i < cols.size(); i++) {
+                                ps.setObject(i + 1, ev.row().get(cols.get(i)));
+                            }
+                            ps.executeUpdate();
+                        }
                     }
+                }
+                conn.commit();
+            } catch (SQLException e) {
+                try {
+                    conn.rollback();
+                } catch (SQLException ignored) {
+                }
+                throw e;
+            } finally {
+                try {
+                    conn.setAutoCommit(origAutoCommit);
+                } catch (SQLException ignored) {
                 }
             }
         } catch (SQLException e) {

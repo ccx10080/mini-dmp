@@ -465,4 +465,21 @@ class WholeDbBatchSyncTest {
                 .filter(a -> "SYNC_DQC".equals(a.get("source_type"))).count();
         assertTrue(dqcAlerts >= 2);
     }
+
+    @Test
+    void testSaveTaskRejectsWatermarkLookbackWithAppendMode() {
+        SyncTaskRequest req = new SyncTaskRequest();
+        req.setTaskCode("sync_bad_lookback_append");
+        req.setTaskName("非法回溯加追加模式");
+        req.setSourceDsCode("ds_src_erp");
+        req.setSourceTable("erp.orders");
+        req.setTargetDsCode("ds_tgt_ods");
+        req.setTargetTable("ods.ods_bad_lookback");
+        req.setSyncMode("APPEND");
+        req.setWatermarkLookbackSec(300L);
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> integrationService.saveTask(req));
+        assertTrue(ex.getMessage().contains("UPSERT"));
+    }
 }

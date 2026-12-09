@@ -17,7 +17,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -31,6 +33,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -337,6 +344,133 @@ class CdcLogEngineTest {
                 }
             } finally {
                 EnvironmentContext.clear();
+            }
+        } finally {
+            Files.deleteIfExists(tmpDuck);
+            Files.deleteIfExists(Path.of(tmpDuck + ".wal"));
+        }
+    }
+
+    @Test
+    void testReadFullyCleanEofVsTruncatedPacket() throws Exception {
+        assertFalse(MySqlBinlogProtocolClient.readFully(new ByteArrayInputStream(new byte[0]), new byte[4], 0, 4),
+                "干净 0 字节 EOF 应返回 false");
+        assertThrows(EOFException.class,
+                () -> MySqlBinlogProtocolClient.readFully(new ByteArrayInputStream(new byte[]{1, 2}), new byte[4], 0, 4),
+                "半包截断必须抛出 EOFException 防止静默丢包");
+    }
+
+    @Test
+    void testBinlogSafePositionDoesNotAdvancePastTableMap() {
+        BinlogEventDecoder decoder = new BinlogEventDecoder("trade_db", "orders", "id", List.of("id", "status", "amount"), "mysql-bin.000001", 4L);
+        decoder.decodeEventFrame(buildRotateFrame("mysql-bin.000002", 120L, 120L));
+        assertEquals(new BinlogPosition("mysql-bin.000002", 120L), decoder.getSafePosition());
+
+        // TABLE_MAP_EVENT 之后未收到 ROWS_EVENT，safePosition 必须停留在 TABLE_MAP 之前，避免跨轮丢失元数据
+        decoder.decodeEventFrame(buildTableMapFrame(42L, "trade_db", "orders", 200L));
+        assertEquals(new BinlogPosition("mysql-bin.000002", 200L), decoder.getCurrentPosition());
+        assertEquals(new BinlogPosition("mysql-bin.000002", 120L), decoder.getSafePosition());
+
+        // 收到配套 WRITE_ROWS_EVENT_V2 后 safePosition 推进至 280
+        decoder.decodeEventFrame(buildWriteRowsV2Frame(42L, 101L, "PAID", 88.5, 280L));
+        assertEquals(new BinlogPosition("mysql-bin.000002", 280L), decoder.getSafePosition());
+    }
+
+    @Test
+    void testPgOutputTransactionBoundaryTracking() {
+        PgOutputDecoder decoder = new PgOutputDecoder("public", "orders", "id");
+        assertFalse(decoder.isInTransaction());
+        decoder.decode(ByteBuffer.wrap(new byte[]{'B'}), "0/100");
+        assertTrue(decoder.isInTransaction());
+        decoder.decode(ByteBuffer.wrap(new byte[]{'C'}), "0/200");
+        assertFalse(decoder.isInTransaction());
+    }
+
+    @Test
+    void testSaveStreamRejectsSqlInjectionAndPollOnceGuardsConcurrency() throws Exception {
+        String uid = UUID.randomUUID().toString().replace("-", "");
+        String metaUrl = "jdbc:h2:mem:cdc_guard_" + uid + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
+        JdbcTemplate metaJdbc = new JdbcTemplate(new DriverManagerDataSource(metaUrl, "sa", ""));
+        Path tmpDuck = Files.createTempFile("dmp-cdc-guard-", ".duckdb");
+        Files.deleteIfExists(tmpDuck);
+        try {
+            DuckDbConfig duckConfig = new TestDuckDbConfig(tmpDuck.toAbsolutePath().toString());
+            ObjectMapper mapper = new ObjectMapper();
+            EnvironmentService envService = new EnvironmentService(metaJdbc, mapper);
+            envService.initTablesAndSeed();
+            CdcEngineService cdc = new CdcEngineService(metaJdbc, new StubDatasourceService(Map.of()), duckConfig, envService, mapper);
+            cdc.initTablesAndSeed();
+
+            // 1. SQL 注入标识符拦截
+            assertThrows(IllegalArgumentException.class, () -> cdc.saveStream(Map.of(
+                    "streamCode", "bad_tbl",
+                    "streamName", "Bad Table",
+                    "sourceTable", "orders; DROP TABLE users",
+                    "targetTable", "ods.ok_tbl"
+            )));
+            assertThrows(IllegalArgumentException.class, () -> cdc.saveStream(Map.of(
+                    "streamCode", "bad_pk",
+                    "streamName", "Bad PK",
+                    "sourceTable", "orders",
+                    "primaryKeyCol", "id OR 1=1",
+                    "targetTable", "ods.ok_tbl"
+            )));
+            assertThrows(IllegalArgumentException.class, () -> cdc.saveStream(Map.of(
+                    "streamCode", "bad_target",
+                    "streamName", "Bad Target",
+                    "sourceTable", "orders",
+                    "targetTable", "ods.orders; DELETE FROM x"
+            )));
+
+            // 2. 并发 pollOnce 防重入锁测试
+            cdc.saveStream(Map.ofEntries(
+                    Map.entry("streamCode", "cdc_lock_test"),
+                    Map.entry("streamName", "并发锁测试"),
+                    Map.entry("sourceType", "MYSQL_BINLOG"),
+                    Map.entry("sourceTable", "orders"),
+                    Map.entry("primaryKeyCol", "id"),
+                    Map.entry("targetTable", "ods.ods_lock_test"),
+                    Map.entry("snapshotMode", "INCREMENTAL_ONLY")
+            ));
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            cdc.setCustomLogAdapter(new LogCaptureAdapter() {
+                @Override
+                public String anchorPosition(Map<String, Object> stream, Connection snapshotConn) {
+                    return "mysql-bin.000001:4";
+                }
+
+                @Override
+                public LogPollBatch pollIncremental(Map<String, Object> stream, String lastOffset) throws Exception {
+                    entered.countDown();
+                    release.await(5, TimeUnit.SECONDS);
+                    return new LogPollBatch(List.of(), lastOffset);
+                }
+            });
+
+            ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                Future<Map<String, Object>> f1 = pool.submit(() -> {
+                    EnvironmentContext.setEnv("PROD");
+                    try {
+                        return cdc.pollOnce("cdc_lock_test");
+                    } finally {
+                        EnvironmentContext.clear();
+                    }
+                });
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                EnvironmentContext.setEnv("PROD");
+                try {
+                    Map<String, Object> concurrentRes = cdc.pollOnce("cdc_lock_test");
+                    assertEquals(Boolean.TRUE, concurrentRes.get("skipped"));
+                } finally {
+                    EnvironmentContext.clear();
+                    release.countDown();
+                }
+                Map<String, Object> firstRes = f1.get(5, TimeUnit.SECONDS);
+                assertNotEquals(Boolean.TRUE, firstRes.get("skipped"));
+            } finally {
+                pool.shutdownNow();
             }
         } finally {
             Files.deleteIfExists(tmpDuck);

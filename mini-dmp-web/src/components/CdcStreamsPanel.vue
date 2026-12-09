@@ -8,7 +8,7 @@
         </a-space>
         <a-space>
           <a-button size="small" @click="openOracleGuide">源库开启指引</a-button>
-          <a-button size="small" @click="loadStreams">刷新</a-button>
+          <a-button size="small" @click="() => loadStreams(false)">刷新</a-button>
           <a-button type="primary" size="small" @click="openModal()">+ 新建 CDC 通道</a-button>
         </a-space>
       </div>
@@ -350,8 +350,8 @@ function opColor(op: string) {
   return 'gray';
 }
 
-async function loadStreams() {
-  loading.value = true;
+async function loadStreams(silent = false) {
+  if (!silent) loading.value = true;
   try {
     streams.value = (await dmpApi.listCdcStreams()).items || [];
     if (!activeEventStream.value && streams.value.length) {
@@ -359,9 +359,9 @@ async function loadStreams() {
       await loadEvents(streams.value[0].stream_code);
     }
   } catch (e: any) {
-    Message.error(e.message);
+    if (!silent) Message.error(e.message);
   } finally {
-    loading.value = false;
+    if (!silent) loading.value = false;
   }
 }
 
@@ -514,7 +514,7 @@ onMounted(() => {
   loadStreams();
   timer = window.setInterval(() => {
     if (hasRunning.value) {
-      loadStreams();
+      loadStreams(true);
       if (activeEventStream.value) loadEvents(activeEventStream.value.stream_code);
     }
   }, 3000);

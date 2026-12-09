@@ -41,7 +41,14 @@ public class PgLogicalReplicationClient {
 
     private static final Logger log = LoggerFactory.getLogger(PgLogicalReplicationClient.class);
 
+    private static final Pattern SAFE_IDENT = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
+
     public record PgPollResult(List<CdcEvent> events, String nextLsn) {}
+
+    @FunctionalInterface
+    public interface PgBatchCommitter {
+        void commit(List<CdcEvent> events, String nextLsn) throws Exception;
+    }
 
     public record PgRelationColumn(String name, int typeOid, boolean isKey) {}
 
@@ -59,6 +66,12 @@ public class PgLogicalReplicationClient {
         String safeSlot = sanitizeIdentifier(slotName, "dmp_cdc_slot");
         String safePub = sanitizeIdentifier(publicationName, "dmp_cdc_pub");
         String safePlugin = (pluginName == null || pluginName.isBlank()) ? "pgoutput" : pluginName.trim().toLowerCase();
+        if (table == null || !SAFE_IDENT.matcher(table.trim()).matches()) {
+            throw new IllegalArgumentException("非法的 PostgreSQL 表名: " + table);
+        }
+        if (schema != null && !schema.isBlank() && !SAFE_IDENT.matcher(schema.trim()).matches()) {
+            throw new IllegalArgumentException("非法的 PostgreSQL Schema 名称: " + schema);
+        }
 
         if ("pgoutput".equals(safePlugin)) {
             boolean pubExists = false;
@@ -70,7 +83,7 @@ public class PgLogicalReplicationClient {
                 }
             }
             if (!pubExists) {
-                String fullTable = (schema == null || schema.isBlank()) ? table : schema + "." + table;
+                String fullTable = (schema == null || schema.isBlank()) ? table.trim() : schema.trim() + "." + table.trim();
                 try (Statement st = jdbcConn.createStatement()) {
                     st.execute("CREATE PUBLICATION " + safePub + " FOR TABLE " + fullTable);
                     log.info("Created PostgreSQL publication {} for {}", safePub, fullTable);
@@ -115,7 +128,8 @@ public class PgLogicalReplicationClient {
     }
 
     /**
-     * 通过 PostgreSQL 原生 Replication 协议拉取一批 WAL 逻辑复制变更事件，并在返回前推进应用/刷盘 LSN。
+     * 通过 PostgreSQL 原生 Replication 协议拉取一批 WAL 逻辑复制变更事件。
+     * 若提供 committer，则先回调落盘（写入 DuckDB + 持久化位点），确认落盘成功后再向 PG 发送 Standby Status Update 推进 LSN，保证至少一次投递不丢数。
      */
     public PgPollResult pollLogicalWal(DatasourceConfig cfg,
                                        String targetSchema,
@@ -126,7 +140,8 @@ public class PgLogicalReplicationClient {
                                        String pluginName,
                                        String startLsnStr,
                                        int maxEvents,
-                                       int maxWaitMs) throws SQLException {
+                                       int maxWaitMs,
+                                       PgBatchCommitter committer) throws Exception {
         String safeSlot = sanitizeIdentifier(slotName, "dmp_cdc_slot");
         String safePub = sanitizeIdentifier(publicationName, "dmp_cdc_pub");
         String safePlugin = (pluginName == null || pluginName.isBlank()) ? "pgoutput" : pluginName.trim().toLowerCase();
@@ -167,7 +182,7 @@ public class PgLogicalReplicationClient {
             try (PGReplicationStream stream = builder.start()) {
                 long deadline = System.currentTimeMillis() + Math.max(300, maxWaitMs);
                 int emptyPolls = 0;
-                while (captured.size() < maxEvents && System.currentTimeMillis() < deadline) {
+                while ((captured.size() < maxEvents || pgOutputDecoder.isInTransaction()) && System.currentTimeMillis() < deadline) {
                     ByteBuffer msg = stream.readPending();
                     if (msg == null) {
                         emptyPolls++;
@@ -197,18 +212,23 @@ public class PgLogicalReplicationClient {
                     }
                 }
 
+                String nextLsn = lastProcessedLsn != null && lastProcessedLsn.asLong() > 0
+                        ? lastProcessedLsn.asString()
+                        : (startLsnStr == null || startLsnStr.isBlank() ? "0/0" : startLsnStr);
+
+                // 先执行下游落盘回调，确认落盘成功后再向 PG 反馈 confirmed_flush_lsn，确保至少一次投递
+                if (committer != null) {
+                    committer.commit(captured, nextLsn);
+                }
+
                 if (lastProcessedLsn != null && lastProcessedLsn.asLong() > 0) {
                     stream.setAppliedLSN(lastProcessedLsn);
                     stream.setFlushedLSN(lastProcessedLsn);
                     stream.forceUpdateStatus();
                 }
+                return new PgPollResult(captured, nextLsn);
             }
         }
-
-        String nextLsn = lastProcessedLsn != null && lastProcessedLsn.asLong() > 0
-                ? lastProcessedLsn.asString()
-                : (startLsnStr == null || startLsnStr.isBlank() ? "0/0" : startLsnStr);
-        return new PgPollResult(captured, nextLsn);
     }
 
     public static LogSequenceNumber parseLsn(String lsnStr) {
@@ -239,11 +259,16 @@ public class PgLogicalReplicationClient {
         private final String targetTable;
         private final String pkCol;
         private final Map<Integer, PgRelationMeta> relations = new HashMap<>();
+        private boolean inTransaction = false;
 
         public PgOutputDecoder(String targetSchema, String targetTable, String pkCol) {
             this.targetSchema = targetSchema == null ? "" : targetSchema;
             this.targetTable = targetTable == null ? "" : targetTable;
             this.pkCol = pkCol == null ? "id" : pkCol.toLowerCase();
+        }
+
+        public boolean isInTransaction() {
+            return inTransaction;
         }
 
         public CdcEvent decode(ByteBuffer buf, String lsnText) {
@@ -253,6 +278,14 @@ public class PgLogicalReplicationClient {
             ByteBuffer bb = buf.slice();
             char msgType = (char) bb.get();
             return switch (msgType) {
+                case 'B' -> {
+                    inTransaction = true;
+                    yield null;
+                }
+                case 'C' -> {
+                    inTransaction = false;
+                    yield null;
+                }
                 case 'R' -> {
                     decodeRelation(bb);
                     yield null;
@@ -260,7 +293,7 @@ public class PgLogicalReplicationClient {
                 case 'I' -> decodeInsert(bb, lsnText);
                 case 'U' -> decodeUpdate(bb, lsnText);
                 case 'D' -> decodeDelete(bb, lsnText);
-                case 'B', 'C', 'T', 'O', 'Y' -> null;
+                case 'T', 'O', 'Y' -> null;
                 default -> null;
             };
         }
