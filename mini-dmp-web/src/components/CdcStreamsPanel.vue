@@ -58,7 +58,7 @@
               <span style="color: #f53f3f; font-weight: 600">-{{ record.total_deletes }}</span>
             </template>
           </a-table-column>
-          <a-table-column title="操作" :width="275">
+          <a-table-column title="操作" :width="200">
             <template #cell="{ record }">
               <a-space size="mini">
                 <a-button
@@ -78,13 +78,16 @@
                   停止
                 </a-button>
                 <a-button size="mini" type="outline" :loading="pollingCode === record.stream_code" @click="pollOnce(record.stream_code)">
-                  拉取一次
+                  拉取
                 </a-button>
-                <a-button size="mini" @click="viewEvents(record)">事件流</a-button>
-                <a-button size="mini" @click="openModal(record)">配</a-button>
-                <a-popconfirm content="确认删除该 CDC 通道？" @ok="deleteStream(record.stream_code)">
-                  <a-button size="mini" status="danger">删</a-button>
-                </a-popconfirm>
+                <a-dropdown trigger="click">
+                  <a-button size="mini">更多 ▾</a-button>
+                  <template #content>
+                    <a-doption @click="viewEvents(record)">查看事件流</a-doption>
+                    <a-doption @click="openModal(record)">编辑配置</a-doption>
+                    <a-doption style="color: #f53f3f" @click="confirmDeleteStream(record)">删除通道</a-doption>
+                  </template>
+                </a-dropdown>
               </a-space>
             </template>
           </a-table-column>
@@ -192,7 +195,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
-import { Message } from '@arco-design/web-vue';
+import { Message, Modal } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 
 defineProps<{ datasources: any[] }>();
@@ -317,6 +320,18 @@ async function deleteStream(code: string) {
   } catch (e: any) {
     Message.error(e.message);
   }
+}
+
+function confirmDeleteStream(record: any) {
+  Modal.warning({
+    title: `确认删除 CDC 通道 · ${record.stream_code}`,
+    content: `将移除实时通道「${record.stream_name}」的配置与位点记录，目标 DuckDB 镜像表数据不受影响。`,
+    hideCancel: false,
+    okText: '确认删除',
+    cancelText: '取消',
+    okButtonProps: { status: 'danger' },
+    onOk: () => deleteStream(record.stream_code),
+  });
 }
 
 async function startStream(code: string) {

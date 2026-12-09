@@ -142,29 +142,32 @@
             </template>
           </a-table-column>
 
-          <a-table-column title="操作" :width="315">
+          <a-table-column title="操作" :width="190">
             <template #cell="{ record }">
               <a-space size="mini">
                 <a-button size="mini" type="outline" @click="openDetailDrawer(record)">详情</a-button>
                 <a-button size="mini" @click="openEditModal(record)">编辑</a-button>
-                <a-button size="mini" @click="openVersions(record)">版本</a-button>
-                <a-button size="mini" @click="cloneMetric(record)">克隆</a-button>
-                <a-button
-                  v-if="record.status === 'published'"
-                  size="mini"
-                  status="warning"
-                  @click="changeStatus(record.metric_code, 'deprecated')"
-                >
-                  下线
-                </a-button>
-                <a-button
-                  v-else
-                  size="mini"
-                  status="success"
-                  @click="changeStatus(record.metric_code, 'published')"
-                >
-                  发布
-                </a-button>
+                <a-dropdown trigger="click">
+                  <a-button size="mini">更多 ▾</a-button>
+                  <template #content>
+                    <a-doption @click="openVersions(record)">版本历史</a-doption>
+                    <a-doption @click="cloneMetric(record)">克隆指标</a-doption>
+                    <a-doption
+                      v-if="record.status === 'published'"
+                      style="color: #ff7d00"
+                      @click="changeStatus(record.metric_code, 'deprecated')"
+                    >
+                      下线指标
+                    </a-doption>
+                    <a-doption
+                      v-else
+                      style="color: #00b42a"
+                      @click="changeStatus(record.metric_code, 'published')"
+                    >
+                      发布指标
+                    </a-doption>
+                  </template>
+                </a-dropdown>
               </a-space>
             </template>
           </a-table-column>

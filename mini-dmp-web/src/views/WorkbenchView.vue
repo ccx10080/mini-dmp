@@ -97,9 +97,9 @@
           <a-table-column title="更新时间" data-index="updated_at" :width="165">
             <template #cell="{ record }">{{ formatTime(record.updated_at) }}</template>
           </a-table-column>
-          <a-table-column title="操作" :width="280">
+          <a-table-column title="操作" :width="210">
             <template #cell="{ record }">
-              <a-space>
+              <a-space size="mini">
                 <a-button size="mini" type="primary" @click="enterCanvas(record.workflow_code)">画布编排</a-button>
                 <a-button
                   size="mini"
@@ -107,12 +107,15 @@
                   :loading="runningCode === record.workflow_code"
                   @click="runWorkflowFromList(record.workflow_code)"
                 >
-                  立即运行
+                  运行
                 </a-button>
-                <a-button size="mini" @click="openHistory(record)">运行历史</a-button>
-                <a-popconfirm content="确认删除该工作流及其 Quartz 调度？" @ok="deleteWf(record.workflow_code)">
-                  <a-button size="mini" status="danger">删除</a-button>
-                </a-popconfirm>
+                <a-dropdown trigger="click">
+                  <a-button size="mini">更多 ▾</a-button>
+                  <template #content>
+                    <a-doption @click="openHistory(record)">运行历史</a-doption>
+                    <a-doption style="color: #f53f3f" @click="confirmDeleteWf(record)">删除工作流</a-doption>
+                  </template>
+                </a-dropdown>
               </a-space>
             </template>
           </a-table-column>
@@ -699,7 +702,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
-import { Message } from '@arco-design/web-vue';
+import { Message, Modal } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 import EtlCanvasView from './EtlCanvasView.vue';
 
@@ -1250,6 +1253,18 @@ async function deleteWf(code: string) {
   } catch (e: any) {
     Message.error(e.message);
   }
+}
+
+function confirmDeleteWf(record: any) {
+  Modal.warning({
+    title: `确认删除工作流 · ${record.workflow_code}`,
+    content: `将同步移除工作流「${record.workflow_name}」及其关联的 Quartz 定时调度。`,
+    hideCancel: false,
+    okText: '确认删除',
+    cancelText: '取消',
+    okButtonProps: { status: 'danger' },
+    onOk: () => deleteWf(record.workflow_code),
+  });
 }
 
 async function openHistory(wf: any) {

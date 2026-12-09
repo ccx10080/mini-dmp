@@ -86,7 +86,7 @@
             </template>
           </a-table-column>
           <a-table-column title="最近状态说明" data-index="last_message" ellipsis tooltip />
-          <a-table-column title="操作" :width="320">
+          <a-table-column title="操作" :width="210">
             <template #cell="{ record }">
               <a-space size="mini">
                 <a-button
@@ -96,7 +96,7 @@
                   :loading="actingCode === record.job_code"
                   @click="startJob(record.job_code)"
                 >
-                  启动 Jet 流
+                  启动
                 </a-button>
                 <a-button
                   v-else
@@ -113,13 +113,16 @@
                   :loading="simCode === record.job_code"
                   @click="simulateJob(record.job_code)"
                 >
-                  Jet 模拟流演练
+                  模拟演练
                 </a-button>
-                <a-button size="mini" @click="openPreview(record)">预览 ODS</a-button>
-                <a-button size="mini" @click="openDrawer(record)">编辑</a-button>
-                <a-popconfirm content="确认删除该 Kafka 流任务？" @ok="deleteJob(record.job_code)">
-                  <a-button size="mini" status="danger">删</a-button>
-                </a-popconfirm>
+                <a-dropdown trigger="click">
+                  <a-button size="mini">更多 ▾</a-button>
+                  <template #content>
+                    <a-doption @click="openPreview(record)">预览 ODS</a-doption>
+                    <a-doption @click="openDrawer(record)">编辑任务</a-doption>
+                    <a-doption style="color: #f53f3f" @click="confirmDeleteJob(record)">删除任务</a-doption>
+                  </template>
+                </a-dropdown>
               </a-space>
             </template>
           </a-table-column>
@@ -210,7 +213,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { Message } from '@arco-design/web-vue';
+import { Message, Modal } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 
 const props = defineProps<{ datasources: any[] }>();
@@ -376,6 +379,18 @@ async function deleteJob(code: string) {
   } catch (e: any) {
     Message.error(e.message);
   }
+}
+
+function confirmDeleteJob(record: any) {
+  Modal.warning({
+    title: `确认删除 Kafka 流任务 · ${record.job_code}`,
+    content: `将停止并移除流任务「${record.job_name}」，已写入 DuckDB 的历史数据不会删除。`,
+    hideCancel: false,
+    okText: '确认删除',
+    cancelText: '取消',
+    okButtonProps: { status: 'danger' },
+    onOk: () => deleteJob(record.job_code),
+  });
 }
 
 onMounted(loadJobs);

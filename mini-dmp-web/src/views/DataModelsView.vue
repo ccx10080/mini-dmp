@@ -121,21 +121,26 @@
             </template>
           </a-table-column>
 
-          <a-table-column title="操作" :width="375">
+          <a-table-column title="操作" :width="210">
             <template #cell="{ record }">
               <a-space size="mini">
                 <a-button size="mini" type="outline" @click="openBuilder(record)">星型配置</a-button>
-                <a-button size="mini" @click="openYamlModal(record.model_code)">YAML</a-button>
-                <a-button size="mini" @click="cloneModel(record)">克隆</a-button>
-                <a-button size="mini" @click="emit('navigate', 'metrics')">配指标</a-button>
-                <a-button size="mini" type="text" @click="emit('navigate', 'adhoc')">即席分析</a-button>
-                <a-popconfirm
-                  v-if="record.model_code !== 'sm_trade_order'"
-                  content="确认删除该数据模型？"
-                  @ok="removeModel(record.model_code)"
-                >
-                  <a-button size="mini" status="danger">删</a-button>
-                </a-popconfirm>
+                <a-button size="mini" @click="emit('navigate', 'adhoc')">即席分析</a-button>
+                <a-dropdown trigger="click">
+                  <a-button size="mini">更多 ▾</a-button>
+                  <template #content>
+                    <a-doption @click="openYamlModal(record.model_code)">导出 YAML</a-doption>
+                    <a-doption @click="cloneModel(record)">克隆模型</a-doption>
+                    <a-doption @click="emit('navigate', 'metrics')">配置指标</a-doption>
+                    <a-doption
+                      v-if="record.model_code !== 'sm_trade_order'"
+                      style="color: #f53f3f"
+                      @click="confirmRemoveModel(record)"
+                    >
+                      删除模型
+                    </a-doption>
+                  </template>
+                </a-dropdown>
               </a-space>
             </template>
           </a-table-column>
@@ -560,7 +565,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { Message } from '@arco-design/web-vue';
+import { Message, Modal } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 
 interface ColInfo {
@@ -1098,6 +1103,18 @@ async function removeModel(code: string) {
   } catch (e: any) {
     Message.error(e.message);
   }
+}
+
+function confirmRemoveModel(record: any) {
+  Modal.warning({
+    title: `确认删除数据模型 · ${record.model_code}`,
+    content: `删除后模型「${record.model_name}」的维度与预聚合定义将不可恢复。`,
+    hideCancel: false,
+    okText: '确认删除',
+    cancelText: '取消',
+    okButtonProps: { status: 'danger' },
+    onOk: () => removeModel(record.model_code),
+  });
 }
 
 onMounted(loadAll);
