@@ -43,7 +43,10 @@ import java.util.concurrent.TimeUnit;
 public class ExternalStorageEngine implements QueryEngineAdapter {
 
     private static final Set<String> SUPPORTED = Set.of("redis", "kafka", "s3", "minio", "oss", "elasticsearch", "es");
-    private static final Set<String> REDIS_READONLY_CMDS = Set.of("PING", "DBSIZE", "INFO", "KEYS", "GET", "TYPE", "TTL", "LLEN", "SCARD", "HLEN");
+    private static final Set<String> REDIS_READONLY_CMDS = Set.of(
+            "PING", "DBSIZE", "INFO", "KEYS", "GET", "TYPE", "TTL", "LLEN", "SCARD", "HLEN",
+            "SCAN_KEYS", "INSPECT_KEY"
+    );
 
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(4))
@@ -162,6 +165,17 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
                 in.readLine();
             }
 
+            if ("SCAN_KEYS".equals(verb)) {
+                String pattern = parts.length >= 2 ? parts[1] : "*";
+                int limit = parts.length >= 3 ? Math.min(Math.max(parsePort(parts[2], 50), 1), 200) : 50;
+                return scanRedisKeys(out, in, pattern, limit);
+            }
+            if ("INSPECT_KEY".equals(verb)) {
+                if (parts.length < 2) throw new IllegalArgumentException("请指定 Key，例如：INSPECT_KEY user:1001");
+                String key = rawCmd.trim().substring(parts[0].length()).trim();
+                return inspectRedisKey(out, in, key);
+            }
+
             sendResp(out, List.of(parts));
             List<Map<String, Object>> rows = new ArrayList<>();
             String first = in.readLine();
@@ -239,6 +253,149 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
         return new String(buf, 0, read);
     }
 
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> scanRedisKeys(OutputStream out, BufferedReader in, String pattern, int limit) throws Exception {
+        List<String> matched = new ArrayList<>();
+        String cursor = "0";
+        int rounds = 0;
+        while (matched.size() < limit && rounds < 20) {
+            rounds++;
+            sendResp(out, List.of("SCAN", cursor, "MATCH", pattern, "COUNT", "100"));
+            Object resp = readRespObject(in);
+            if (!(resp instanceof List<?> pair) || pair.size() < 2) break;
+            cursor = String.valueOf(pair.get(0));
+            if (pair.get(1) instanceof List<?> batch) {
+                for (Object k : batch) {
+                    if (k != null) matched.add(String.valueOf(k));
+                    if (matched.size() >= limit) break;
+                }
+            }
+            if ("0".equals(cursor)) break;
+        }
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (String key : matched) {
+            sendResp(out, List.of("TYPE", key));
+            String type = String.valueOf(readRespObject(in));
+            sendResp(out, List.of("TTL", key));
+            Object ttlObj = readRespObject(in);
+            long ttl = ttlObj instanceof Number n ? n.longValue() : -2L;
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("key", key);
+            row.put("type", type);
+            row.put("ttl", ttl);
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private List<Map<String, Object>> inspectRedisKey(OutputStream out, BufferedReader in, String key) throws Exception {
+        sendResp(out, List.of("TYPE", key));
+        String type = String.valueOf(readRespObject(in));
+        sendResp(out, List.of("TTL", key));
+        Object ttlObj = readRespObject(in);
+        long ttl = ttlObj instanceof Number n ? n.longValue() : -2L;
+
+        List<Map<String, Object>> rows = new ArrayList<>();
+        switch (type.toLowerCase(Locale.ROOT)) {
+            case "string" -> {
+                sendResp(out, List.of("GET", key));
+                String val = String.valueOf(readRespObject(in));
+                if (val.length() > 4000) val = val.substring(0, 4000) + "...(truncated)";
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("field", "(string)");
+                r.put("value", val);
+                r.put("type", type);
+                r.put("ttl", ttl);
+                rows.add(r);
+            }
+            case "hash" -> {
+                sendResp(out, List.of("HGETALL", key));
+                Object res = readRespObject(in);
+                if (res instanceof List<?> list) {
+                    for (int i = 0; i + 1 < list.size() && rows.size() < 100; i += 2) {
+                        Map<String, Object> r = new LinkedHashMap<>();
+                        r.put("field", String.valueOf(list.get(i)));
+                        r.put("value", String.valueOf(list.get(i + 1)));
+                        r.put("type", type);
+                        r.put("ttl", ttl);
+                        rows.add(r);
+                    }
+                }
+            }
+            case "list" -> {
+                sendResp(out, List.of("LRANGE", key, "0", "49"));
+                Object res = readRespObject(in);
+                if (res instanceof List<?> list) {
+                    for (int i = 0; i < list.size(); i++) {
+                        Map<String, Object> r = new LinkedHashMap<>();
+                        r.put("field", "[" + i + "]");
+                        r.put("value", String.valueOf(list.get(i)));
+                        r.put("type", type);
+                        r.put("ttl", ttl);
+                        rows.add(r);
+                    }
+                }
+            }
+            case "set" -> {
+                sendResp(out, List.of("SMEMBERS", key));
+                Object res = readRespObject(in);
+                if (res instanceof List<?> list) {
+                    for (int i = 0; i < Math.min(list.size(), 50); i++) {
+                        Map<String, Object> r = new LinkedHashMap<>();
+                        r.put("field", "member_" + (i + 1));
+                        r.put("value", String.valueOf(list.get(i)));
+                        r.put("type", type);
+                        r.put("ttl", ttl);
+                        rows.add(r);
+                    }
+                }
+            }
+            case "zset" -> {
+                sendResp(out, List.of("ZRANGE", key, "0", "49", "WITHSCORES"));
+                Object res = readRespObject(in);
+                if (res instanceof List<?> list) {
+                    for (int i = 0; i + 1 < list.size(); i += 2) {
+                        Map<String, Object> r = new LinkedHashMap<>();
+                        r.put("field", "score=" + list.get(i + 1));
+                        r.put("value", String.valueOf(list.get(i)));
+                        r.put("type", type);
+                        r.put("ttl", ttl);
+                        rows.add(r);
+                    }
+                }
+            }
+            default -> {
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("field", "(info)");
+                r.put("value", "none".equalsIgnoreCase(type) ? "Key 不存在或已过期" : "不支持直接预览的类型: " + type);
+                r.put("type", type);
+                r.put("ttl", ttl);
+                rows.add(r);
+            }
+        }
+        return rows;
+    }
+
+    private Object readRespObject(BufferedReader in) throws Exception {
+        String line = in.readLine();
+        if (line == null) return null;
+        if (line.startsWith("+")) return line.substring(1);
+        if (line.startsWith("-")) throw new IllegalStateException("Redis 错误: " + line.substring(1));
+        if (line.startsWith(":")) return Long.parseLong(line.substring(1));
+        if (line.startsWith("$")) {
+            int len = Integer.parseInt(line.substring(1));
+            return len < 0 ? null : readBulk(in, len);
+        }
+        if (line.startsWith("*")) {
+            int count = Integer.parseInt(line.substring(1));
+            if (count < 0) return List.of();
+            List<Object> arr = new ArrayList<>(Math.min(count, 500));
+            for (int i = 0; i < count; i++) { arr.add(readRespObject(in)); }
+            return arr;
+        }
+        return line;
+    }
+
     private HostPortDb parseRedisUrl(String url) {
         try {
             URI uri = URI.create(url.contains("://") ? url : "redis://" + url);
@@ -268,6 +425,11 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
         String upper = normalized.toUpperCase(Locale.ROOT);
         if (upper.equals("LIST_TOPICS") || upper.equals("SHOW TOPICS")) {
             return listKafkaTopics(config, url);
+        }
+        if (upper.startsWith("INSPECT_TOPIC")) {
+            String[] parts = normalized.split("\\s+");
+            String topic = parts.length >= 2 ? parts[1] : extractKafkaDefaultTopic(url);
+            return inspectKafkaTopic(config, url, topic);
         }
         if (upper.startsWith("SAMPLE")) {
             String[] parts = normalized.split("\\s+");
@@ -316,6 +478,47 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
             return rows;
         } catch (Exception e) {
             throw new IllegalStateException("Kafka 拉取 Topic 列表失败: " + e.getMessage(), e);
+        }
+    }
+
+    private List<Map<String, Object>> inspectKafkaTopic(DatasourceConfig config, String url, String topic) {
+        if (topic == null || topic.isBlank()) {
+            throw new IllegalArgumentException("请指定 Topic，例如：INSPECT_TOPIC ods_events");
+        }
+        Properties adminProps = buildKafkaProps(config, url);
+        Properties consumerProps = buildKafkaProps(config, url);
+        consumerProps.put(ConsumerConfig.GROUP_ID_CONFIG, "mini-dmp-inspect-" + UUID.randomUUID().toString().substring(0, 8));
+        consumerProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        consumerProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        consumerProps.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+
+        try (AdminClient admin = AdminClient.create(adminProps);
+             KafkaConsumer<String, String> consumer = new KafkaConsumer<>(consumerProps)) {
+            TopicDescription td = admin.describeTopics(List.of(topic)).allTopicNames().get(5, TimeUnit.SECONDS).get(topic);
+            if (td == null) return List.of();
+            List<TopicPartition> tps = td.partitions().stream()
+                    .map(p -> new TopicPartition(topic, p.partition()))
+                    .toList();
+            Map<TopicPartition, Long> begins = consumer.beginningOffsets(tps, Duration.ofSeconds(4));
+            Map<TopicPartition, Long> ends = consumer.endOffsets(tps, Duration.ofSeconds(4));
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (var p : td.partitions()) {
+                TopicPartition tp = new TopicPartition(topic, p.partition());
+                long begin = begins.getOrDefault(tp, 0L);
+                long end = ends.getOrDefault(tp, 0L);
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("partition", p.partition());
+                row.put("leader", p.leader() != null ? p.leader().host() + ":" + p.leader().port() : "-");
+                row.put("replicas", p.replicas().size());
+                row.put("isr", p.isr().size());
+                row.put("earliest_offset", begin);
+                row.put("latest_offset", end);
+                row.put("message_count", Math.max(0L, end - begin));
+                rows.add(row);
+            }
+            return rows;
+        } catch (Exception e) {
+            throw new IllegalStateException("Kafka 探测 Topic 分区失败 (" + topic + "): " + e.getMessage(), e);
         }
     }
 
@@ -441,6 +644,12 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
     private List<Map<String, Object>> queryS3(DatasourceConfig config, String url, String cmd) {
         String normalized = cmd == null ? "" : cmd.trim();
         String upper = normalized.toUpperCase(Locale.ROOT);
+        if (upper.startsWith("LIST_OBJECTS")) {
+            String[] parts = normalized.split("\\s+");
+            String prefix = parts.length >= 2 && !"*".equals(parts[1]) ? parts[1].trim() : "";
+            int limit = parts.length >= 3 ? Math.min(Math.max(parsePort(parts[2], 100), 1), 500) : 100;
+            return listS3Objects(url, prefix, limit);
+        }
         if (upper.startsWith("PREVIEW_PARQUET") || upper.startsWith("PREVIEW_CSV")) {
             boolean isParquet = upper.startsWith("PREVIEW_PARQUET");
             String[] parts = normalized.split("\\s+");
@@ -542,6 +751,86 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
         return List.of(row);
     }
 
+    private List<Map<String, Object>> listS3Objects(String url, String prefix, int limit) {
+        String httpBucket = normalizeS3HttpUrl(url).replaceAll("/+$", "");
+        String bucketName = extractS3BucketName(url);
+        StringBuilder target = new StringBuilder(httpBucket).append("?list-type=2&max-keys=").append(limit);
+        if (prefix != null && !prefix.isBlank()) {
+            target.append("&prefix=").append(java.net.URLEncoder.encode(prefix, StandardCharsets.UTF_8));
+        }
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(target.toString()))
+                    .timeout(Duration.ofSeconds(6))
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new IllegalStateException("S3 ListObjects HTTP " + resp.statusCode() + ": " + resp.body());
+            }
+            return parseS3ListObjectsXml(resp.body(), bucketName);
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("列举对象存储文件失败 (" + httpBucket + "): " + e.getMessage(), e);
+        }
+    }
+
+    public List<Map<String, Object>> parseS3ListObjectsXml(String xml, String bucketName) {
+        if (xml == null || xml.isBlank()) return List.of();
+        List<Map<String, Object>> rows = new ArrayList<>();
+        java.util.regex.Matcher blockMatcher = java.util.regex.Pattern
+                .compile("<Contents>(.*?)</Contents>", java.util.regex.Pattern.DOTALL)
+                .matcher(xml);
+        while (blockMatcher.find()) {
+            String block = blockMatcher.group(1);
+            String key = extractXmlTag(block, "Key");
+            if (key == null || key.isBlank() || key.endsWith("/")) continue;
+            long size = 0L;
+            try {
+                String sz = extractXmlTag(block, "Size");
+                if (sz != null && !sz.isBlank()) size = Long.parseLong(sz.trim());
+            } catch (NumberFormatException ignored) {
+            }
+            String lastMod = extractXmlTag(block, "LastModified");
+            String lowerKey = key.toLowerCase(Locale.ROOT);
+            String fmt = lowerKey.endsWith(".parquet") ? "parquet"
+                    : lowerKey.endsWith(".csv") ? "csv"
+                    : lowerKey.endsWith(".json") || lowerKey.endsWith(".jsonl") ? "json"
+                    : "file";
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("key", key);
+            row.put("size_bytes", size);
+            row.put("size_human", formatBytes(size));
+            row.put("last_modified", lastMod == null ? "-" : lastMod);
+            row.put("format", fmt);
+            row.put("s3_path", (bucketName == null || bucketName.isBlank()) ? key : "s3://" + bucketName + "/" + key);
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private String extractXmlTag(String xml, String tag) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("<" + tag + ">(.*?)</" + tag + ">", java.util.regex.Pattern.DOTALL)
+                .matcher(xml);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    private String extractS3BucketName(String url) {
+        String stripped = url.replaceFirst("(?i)^(s3|minio|oss|https?)://", "");
+        int slash = stripped.indexOf('/');
+        if (slash < 0 || slash == stripped.length() - 1) return "";
+        return stripped.substring(slash + 1).split("/")[0];
+    }
+
+    private String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        if (bytes < 1024L * 1024 * 1024) return String.format(Locale.ROOT, "%.2f MB", bytes / (1024.0 * 1024.0));
+        return String.format(Locale.ROOT, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
     private String normalizeS3HttpUrl(String url) {
         if (url.startsWith("http://") || url.startsWith("https://")) return url;
         String stripped = url.replaceFirst("(?i)^(s3|minio|oss)://", "");
@@ -594,6 +883,16 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
                     if (rows.size() >= 100) break;
                 }
                 return rows;
+            }
+
+            if (upper.startsWith("INSPECT_MAPPING") || upper.startsWith("MAPPING")) {
+                String[] parts = normalized.split("\\s+");
+                String index = parts.length >= 2 ? parts[1] : defaultIndex;
+                if (index == null || index.isBlank()) {
+                    throw new IllegalArgumentException("请指定索引名称，例如：INSPECT_MAPPING logs_index");
+                }
+                String body = sendEsRequest(config, base + "/" + index + "/_mapping", "GET", null);
+                return parseEsMappingResponse(body);
             }
 
             if (upper.startsWith("COUNT")) {
@@ -675,6 +974,46 @@ public class ExternalStorageEngine implements QueryEngineAdapter {
             rows.add(row);
         }
         return rows;
+    }
+
+    @SuppressWarnings("unchecked")
+    public List<Map<String, Object>> parseEsMappingResponse(String jsonBody) throws Exception {
+        Map<String, Object> parsed = objectMapper.readValue(jsonBody, Map.class);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Map.Entry<String, Object> idxEntry : parsed.entrySet()) {
+            if (!(idxEntry.getValue() instanceof Map<?, ?> idxObj)) continue;
+            Object mappingsObj = idxObj.get("mappings");
+            if (!(mappingsObj instanceof Map<?, ?> mappings)) continue;
+            Object propsObj = mappings.get("properties");
+            if (propsObj instanceof Map<?, ?> props) {
+                flattenEsProperties("", props, rows);
+            }
+            break;
+        }
+        return rows;
+    }
+
+    private void flattenEsProperties(String prefix, Map<?, ?> props, List<Map<String, Object>> sink) {
+        for (Map.Entry<?, ?> entry : props.entrySet()) {
+            String name = String.valueOf(entry.getKey());
+            String fullPath = prefix.isEmpty() ? name : prefix + "." + name;
+            if (!(entry.getValue() instanceof Map<?, ?> def)) continue;
+            String type = def.get("type") != null ? String.valueOf(def.get("type")) : (def.containsKey("properties") ? "object" : "unknown");
+            StringBuilder extra = new StringBuilder();
+            if (def.get("format") != null) extra.append("format=").append(def.get("format")).append(" ");
+            if (def.get("analyzer") != null) extra.append("analyzer=").append(def.get("analyzer")).append(" ");
+            if (def.get("fields") instanceof Map<?, ?> subFields && !subFields.isEmpty()) {
+                extra.append("subfields=").append(subFields.keySet());
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("field", fullPath);
+            row.put("type", type);
+            row.put("extra", extra.toString().trim().isEmpty() ? "-" : extra.toString().trim());
+            sink.add(row);
+            if (def.get("properties") instanceof Map<?, ?> nested) {
+                flattenEsProperties(fullPath, nested, sink);
+            }
+        }
     }
 
     public String normalizeEsBaseUrl(String url) {

@@ -4,8 +4,10 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.minidmp.datasource.model.DatasourceConfig;
 import com.minidmp.datasource.model.DatasourceRequest;
+import com.minidmp.engine.JdbcConnectionPoolManager;
 import com.minidmp.engine.QueryEngineRouter;
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -25,15 +27,26 @@ public class DatasourceService {
     private final ObjectMapper jsonMapper;
     private final CryptoService crypto;
     private final QueryEngineRouter router;
+    private final JdbcConnectionPoolManager poolManager;
 
     public DatasourceService(JdbcTemplate jdbcTemplate,
                              ObjectMapper jsonMapper,
                              CryptoService crypto,
                              QueryEngineRouter router) {
+        this(jdbcTemplate, jsonMapper, crypto, router, null);
+    }
+
+    @Autowired
+    public DatasourceService(JdbcTemplate jdbcTemplate,
+                             ObjectMapper jsonMapper,
+                             CryptoService crypto,
+                             QueryEngineRouter router,
+                             JdbcConnectionPoolManager poolManager) {
         this.jdbcTemplate = jdbcTemplate;
         this.jsonMapper = jsonMapper;
         this.crypto = crypto;
         this.router = router;
+        this.poolManager = poolManager;
     }
 
     @PostConstruct
@@ -73,9 +86,10 @@ public class DatasourceService {
     }
 
     public Map<String, Object> modify(String code, DatasourceRequest req) {
+        DatasourceConfig prevCfg = loadDecryptedConfig(code);
         DatasourceConfig updatedCfg = extractConfig(req);
         if (updatedCfg.getPassword() == null || updatedCfg.getPassword().isBlank() || PASSWORD_MASK.equals(updatedCfg.getPassword())) {
-            updatedCfg.setPassword(loadDecryptedConfig(code).getPassword());
+            updatedCfg.setPassword(prevCfg.getPassword());
         }
         String storedJson = encodeEncrypted(updatedCfg);
         String accessMode = normalizeAccessMode(req.getAccessMode());
@@ -85,7 +99,39 @@ public class DatasourceService {
         if (count == 0) {
             throw new IllegalArgumentException("Datasource not found: " + code);
         }
+        // 配置/凭证变更后立即驱逐旧连接池缓存，防止继续复用旧密码或旧参数连接
+        if (poolManager != null) {
+            poolManager.evictByUrl(prevCfg.getJdbcUrl());
+            poolManager.evictByUrl(updatedCfg.getJdbcUrl());
+        }
         return findByCode(code);
+    }
+
+    public Map<String, Object> updateStatus(String code, String status) {
+        if (DEFAULT_DUCKDB_CODE.equals(code) && "disabled".equalsIgnoreCase(status)) {
+            throw new IllegalArgumentException("内置本地 DuckDB 数仓不可停用");
+        }
+        String normalized = "disabled".equalsIgnoreCase(status) ? "disabled" : "active";
+        int count = jdbcTemplate.update(
+                "UPDATE dmp_datasource SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE code = ?",
+                normalized, code);
+        if (count == 0) {
+            throw new IllegalArgumentException("Datasource not found: " + code);
+        }
+        if ("disabled".equals(normalized)) {
+            evictPoolByCode(code);
+        }
+        return findByCode(code);
+    }
+
+    public int evictPoolByCode(String code) {
+        if (poolManager == null) return 0;
+        try {
+            DatasourceConfig cfg = loadDecryptedConfig(code);
+            return poolManager.evictByUrl(cfg.getJdbcUrl());
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     public void remove(String code) {
@@ -100,6 +146,7 @@ public class DatasourceService {
                     .collect(Collectors.joining(", "));
             throw new IllegalStateException("数据源 [" + code + "] 仍被 " + refs.size() + " 个任务引用（" + summary + "），请先解绑后再删除");
         }
+        evictPoolByCode(code);
         int count = jdbcTemplate.update("DELETE FROM dmp_datasource WHERE code = ?", code);
         if (count == 0) {
             throw new IllegalArgumentException("Datasource not found: " + code);

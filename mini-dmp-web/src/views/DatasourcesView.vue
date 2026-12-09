@@ -75,6 +75,7 @@
             <a-option value="dev">DEV</a-option>
           </a-select>
           <a-button size="small" :loading="probingAll" @click="probeAll">一键全部探活</a-button>
+          <a-button size="small" @click="openPoolDrawer">连接池监控</a-button>
           <a-button size="small" @click="openDriverDrawer">驱动插件</a-button>
           <a-button size="small" @click="loadList">刷新</a-button>
         </a-space>
@@ -92,9 +93,17 @@
         :bordered="{ wrapper: true, cell: false }"
       >
         <template #columns>
-          <a-table-column title="数据源" :width="205">
+          <a-table-column title="数据源" :width="215">
             <template #cell="{ record }">
-              <div style="font-weight: 600; color: var(--dmp-text)">{{ record.name }}</div>
+              <div style="display: flex; align-items: center; gap: 6px">
+                <span
+                  style="font-weight: 600"
+                  :style="{ color: record.status === 'disabled' ? 'var(--dmp-text-muted)' : 'var(--dmp-text)' }"
+                >
+                  {{ record.name }}
+                </span>
+                <a-tag v-if="record.status === 'disabled'" color="gray" size="small">已停用</a-tag>
+              </div>
               <div style="font-size: 11.5px; color: var(--dmp-text-secondary)">
                 <code>{{ record.code }}</code>
               </div>
@@ -120,9 +129,10 @@
             </template>
           </a-table-column>
 
-          <a-table-column title="连通状态" :width="135">
+          <a-table-column title="连通状态" :width="145">
             <template #cell="{ record }">
-              <a-tag v-if="healthMap[record.code]?.testing" color="arcoblue" size="small" bordered>探活中...</a-tag>
+              <a-tag v-if="record.status === 'disabled'" color="gray" size="small" bordered>已停用 · 暂停巡检</a-tag>
+              <a-tag v-else-if="healthMap[record.code]?.testing" color="arcoblue" size="small" bordered>探活中...</a-tag>
               <a-tag v-else-if="healthMap[record.code]?.status === 'ok'" color="green" size="small" bordered>
                 连通 · {{ healthMap[record.code].latencyMs }}ms
               </a-tag>
@@ -146,32 +156,61 @@
             </template>
           </a-table-column>
 
-          <a-table-column title="操作" :width="370">
+          <a-table-column title="操作" :width="240">
             <template #cell="{ record }">
               <a-space size="mini">
-                <a-button size="mini" :loading="healthMap[record.code]?.testing" @click="testConn(record.code)">探活</a-button>
+                <a-button
+                  size="mini"
+                  :disabled="record.status === 'disabled'"
+                  :loading="healthMap[record.code]?.testing"
+                  @click="testConn(record.code)"
+                >
+                  探活
+                </a-button>
                 <a-button
                   v-if="!isInfraEngine(record.engine_type)"
                   size="mini"
                   type="outline"
                   @click="openBrowserDrawer(record)"
                 >
-                  库表浏览
+                  库表
+                </a-button>
+                <a-button
+                  v-else
+                  size="mini"
+                  type="outline"
+                  @click="openInfraBrowser(record)"
+                >
+                  结构浏览
                 </a-button>
                 <a-button size="mini" @click="openSqlDrawer(record)">
-                  {{ isInfraEngine(record.engine_type) ? '连接诊断' : 'SQL 调试' }}
+                  {{ isInfraEngine(record.engine_type) ? '诊断' : 'SQL' }}
                 </a-button>
-                <a-button size="mini" @click="openHealthHistory(record)">巡检历史</a-button>
-                <a-button size="mini" @click="openRefsModal(record)">引用</a-button>
-                <a-button size="mini" @click="cloneDatasource(record)">克隆</a-button>
-                <a-button size="mini" @click="openModal(record)">编辑</a-button>
-                <a-popconfirm
-                  v-if="record.code !== 'ds_local_duckdb'"
-                  content="确认删除该数据源？（若存在下游引用将自动阻断）"
-                  @ok="removeDs(record.code)"
-                >
-                  <a-button size="mini" status="danger">删</a-button>
-                </a-popconfirm>
+                <a-dropdown trigger="click">
+                  <a-button size="mini">更多 ▾</a-button>
+                  <template #content>
+                    <a-doption @click="openModal(record)">编辑配置</a-doption>
+                    <a-doption @click="cloneDatasource(record)">克隆数据源</a-doption>
+                    <a-doption @click="openHealthHistory(record)">巡检历史</a-doption>
+                    <a-doption @click="openRefsModal(record)">下游引用</a-doption>
+                    <a-doption v-if="!isInfraEngine(record.engine_type)" @click="evictPoolByCode(record.code)">
+                      重置连接池
+                    </a-doption>
+                    <a-doption
+                      v-if="record.code !== 'ds_local_duckdb'"
+                      @click="toggleDsStatus(record)"
+                    >
+                      {{ record.status === 'disabled' ? '重新启用' : '停用（暂停巡检）' }}
+                    </a-doption>
+                    <a-doption
+                      v-if="record.code !== 'ds_local_duckdb'"
+                      style="color: #f53f3f"
+                      @click="confirmRemoveDs(record)"
+                    >
+                      删除数据源
+                    </a-doption>
+                  </template>
+                </a-dropdown>
               </a-space>
             </template>
           </a-table-column>
@@ -476,6 +515,195 @@
       </div>
     </a-drawer>
 
+    <!-- 非 SQL 结构浏览器抽屉（ES / Kafka / Redis / S3 对称浏览体验） -->
+    <a-drawer
+      v-model:visible="infraBrowserVisible"
+      :title="infraBrowserTitle"
+      :width="860"
+      :footer="false"
+    >
+      <div class="browser-toolbar">
+        <a-space size="small">
+          <a-input-search
+            v-model="infraFilter"
+            size="small"
+            :placeholder="infraFilterPlaceholder"
+            style="width: 280px"
+            allow-clear
+            @search="onInfraFilterSearch"
+            @press-enter="onInfraFilterSearch"
+          />
+          <a-button size="small" :loading="infraListLoading" @click="loadInfraItems">
+            {{ infraEngineType === 'redis' || infraEngineType === 's3' ? '按条件检索' : '刷新列表' }}
+          </a-button>
+        </a-space>
+        <a-button size="small" type="outline" @click="jumpToInfraDiag">
+          进入诊断台
+        </a-button>
+      </div>
+
+      <div class="browser-split">
+        <div class="browser-left" style="width: 270px">
+          <div class="browser-col-head">
+            {{ infraLeftTitle }} ({{ filteredInfraItems.length }})
+          </div>
+          <a-spin :loading="infraListLoading" style="width: 100%">
+            <div class="table-list">
+              <div
+                v-for="item in filteredInfraItems"
+                :key="infraItemKey(item)"
+                class="table-item"
+                :class="{ active: selectedInfraKey === infraItemKey(item) }"
+                @click="selectInfraItem(item)"
+              >
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px">
+                  <span class="tb-name" :title="infraItemKey(item)">{{ infraItemKey(item) }}</span>
+                  <a-tag v-if="infraEngineType === 'es'" :color="item.health === 'green' ? 'green' : item.health === 'yellow' ? 'orange' : 'red'" size="small">
+                    {{ item.docs_count ?? 0 }}
+                  </a-tag>
+                  <a-tag v-else-if="infraEngineType === 'kafka'" color="arcoblue" size="small">
+                    {{ item.partitions ?? 0 }}P
+                  </a-tag>
+                  <a-tag v-else-if="infraEngineType === 'redis'" color="magenta" size="small">
+                    {{ item.type || 'key' }}
+                  </a-tag>
+                  <a-tag v-else-if="infraEngineType === 's3'" :color="item.format === 'parquet' ? 'purple' : item.format === 'csv' ? 'green' : 'gray'" size="small">
+                    {{ item.format || 'file' }}
+                  </a-tag>
+                </div>
+                <div style="font-size: 11px; color: var(--dmp-text-muted); margin-top: 2px">
+                  <template v-if="infraEngineType === 'es'">大小 {{ item.store_size || '-' }} · 主分片 {{ item.pri ?? '-' }}</template>
+                  <template v-else-if="infraEngineType === 'kafka'">{{ item.internal ? '内部 Topic' : '业务 Topic' }}</template>
+                  <template v-else-if="infraEngineType === 'redis'">TTL: {{ Number(item.ttl) < 0 ? '永不过期' : `${item.ttl}s` }}</template>
+                  <template v-else-if="infraEngineType === 's3'">{{ item.size_human || '-' }}</template>
+                </div>
+              </div>
+              <a-empty v-if="!infraListLoading && !filteredInfraItems.length" :description="infraEmptyHint" />
+            </div>
+          </a-spin>
+        </div>
+
+        <div class="browser-right" style="padding: 0 12px 12px">
+          <!-- ES & Kafka: 双 Tab（结构/分区 + 抽样数据） -->
+          <template v-if="infraEngineType === 'es' || infraEngineType === 'kafka'">
+            <a-tabs v-model:active-key="infraRightTab" size="small" @change="onInfraTabChange">
+              <a-tab-pane key="schema" :title="infraEngineType === 'es' ? 'Mapping 字段结构' : '分区与 Offset 分布'">
+                <a-table
+                  v-if="infraEngineType === 'es'"
+                  :data="infraDetailRows"
+                  :loading="infraDetailLoading"
+                  :pagination="{ pageSize: 12 }"
+                  size="small"
+                  :bordered="{ wrapper: true, cell: false }"
+                >
+                  <template #columns>
+                    <a-table-column title="字段路径 (Field)" data-index="field" />
+                    <a-table-column title="类型 (Type)" :width="120">
+                      <template #cell="{ record }">
+                        <a-tag size="small" color="cyan" bordered>{{ record.type }}</a-tag>
+                      </template>
+                    </a-table-column>
+                    <a-table-column title="属性 / 子字段" data-index="extra" ellipsis tooltip />
+                  </template>
+                </a-table>
+                <a-table
+                  v-else
+                  :data="infraDetailRows"
+                  :loading="infraDetailLoading"
+                  :pagination="false"
+                  size="small"
+                  :bordered="{ wrapper: true, cell: false }"
+                >
+                  <template #columns>
+                    <a-table-column title="分区" data-index="partition" :width="65" />
+                    <a-table-column title="Leader" data-index="leader" :width="145" />
+                    <a-table-column title="副本/ISR" :width="85">
+                      <template #cell="{ record }">{{ record.replicas }} / {{ record.isr }}</template>
+                    </a-table-column>
+                    <a-table-column title="Earliest" data-index="earliest_offset" :width="95" />
+                    <a-table-column title="Latest" data-index="latest_offset" :width="95" />
+                    <a-table-column title="估算消息数" data-index="message_count" :width="105" />
+                  </template>
+                </a-table>
+              </a-tab-pane>
+              <a-tab-pane key="sample" :title="infraEngineType === 'es' ? '文档抽样 (20条)' : '最新消息抽样 (20条)'">
+                <div style="margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center">
+                  <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+                    {{ selectedInfraKey ? `当前对象：${selectedInfraKey}` : '请先在左侧选择对象' }}
+                  </span>
+                  <a-button size="mini" :loading="infraSampleLoading" :disabled="!selectedInfraKey" @click="loadInfraSample">
+                    重新抽样
+                  </a-button>
+                </div>
+                <a-table
+                  :data="infraSampleRows"
+                  :columns="infraSampleCols"
+                  :loading="infraSampleLoading"
+                  :pagination="{ pageSize: 8 }"
+                  size="small"
+                  :bordered="{ wrapper: true, cell: false }"
+                  :scroll="{ x: 'max-content' }"
+                />
+              </a-tab-pane>
+            </a-tabs>
+          </template>
+
+          <!-- Redis: Key 详情与值预览 -->
+          <template v-else-if="infraEngineType === 'redis'">
+            <div class="browser-col-head" style="margin: 0 -12px 10px; display: flex; justify-content: space-between; align-items: center">
+              <span>Key 值预览 {{ selectedInfraKey ? `· ${selectedInfraKey}` : '' }}</span>
+              <a-space v-if="selectedInfraItem" size="mini">
+                <a-tag size="small" color="magenta" bordered>{{ selectedInfraItem.type }}</a-tag>
+                <a-tag size="small" color="gray" bordered>
+                  TTL: {{ Number(selectedInfraItem.ttl) < 0 ? '永不过期' : `${selectedInfraItem.ttl}s` }}
+                </a-tag>
+              </a-space>
+            </div>
+            <a-table
+              :data="infraDetailRows"
+              :loading="infraDetailLoading"
+              :pagination="{ pageSize: 12 }"
+              size="small"
+              :bordered="{ wrapper: true, cell: false }"
+            >
+              <template #columns>
+                <a-table-column title="字段 / 索引 / 分值" data-index="field" :width="180" />
+                <a-table-column title="值内容 (Value)" data-index="value" ellipsis tooltip />
+              </template>
+            </a-table>
+          </template>
+
+          <!-- S3 / MinIO / OSS: 对象元信息 + Parquet/CSV 数据预览 -->
+          <template v-else-if="infraEngineType === 's3'">
+            <div class="browser-col-head" style="margin: 0 -12px 10px; display: flex; justify-content: space-between; align-items: center">
+              <span>对象文件预览 {{ selectedInfraKey ? `· ${selectedInfraKey}` : '' }}</span>
+              <a-button v-if="selectedInfraItem?.s3_path" size="mini" type="text" @click="copyUrl(selectedInfraItem.s3_path)">
+                复制 S3 路径
+              </a-button>
+            </div>
+            <div v-if="selectedInfraItem" style="margin-bottom: 10px; font-size: 12px; color: var(--dmp-text-secondary); display: flex; gap: 14px; flex-wrap: wrap">
+              <span>路径：<code>{{ selectedInfraItem.s3_path }}</code></span>
+              <span>大小：{{ selectedInfraItem.size_human }}</span>
+              <span>更新时间：{{ selectedInfraItem.last_modified }}</span>
+            </div>
+            <a-alert v-if="selectedInfraItem && !['parquet', 'csv'].includes(selectedInfraItem.format)" type="info" style="margin-bottom: 10px">
+              当前文件格式为 <code>{{ selectedInfraItem.format }}</code>，结构化数据预览目前支持 Parquet 与 CSV 文件。
+            </a-alert>
+            <a-table
+              v-else
+              :data="infraSampleRows"
+              :columns="infraSampleCols"
+              :loading="infraSampleLoading"
+              :pagination="{ pageSize: 10 }"
+              size="small"
+              :bordered="{ wrapper: true, cell: false }"
+              :scroll="{ x: 'max-content' }"
+            />
+          </template>
+        </div>
+      </div>
+    </a-drawer>
+
     <!-- 只读 SQL / 命令诊断抽屉 -->
     <a-drawer
       v-model:visible="sqlDrawerVisible"
@@ -631,12 +859,86 @@
         </a-table>
       </a-space>
     </a-drawer>
+
+    <!-- 外部 JDBC 连接池运行时监控抽屉 -->
+    <a-drawer v-model:visible="poolDrawerVisible" title="外部 JDBC 连接池监控 (HikariCP)" :width="760" :footer="false">
+      <a-space direction="vertical" fill size="medium">
+        <a-row :gutter="12">
+          <a-col :span="6">
+            <div class="pool-mini-kpi">
+              <div class="pool-mini-label">已缓存连接池</div>
+              <div class="pool-mini-val">{{ poolStats.poolCount }} / {{ poolStats.maxPools }}</div>
+            </div>
+          </a-col>
+          <a-col :span="6">
+            <div class="pool-mini-kpi">
+              <div class="pool-mini-label">活跃连接</div>
+              <div class="pool-mini-val" style="color: #165dff">{{ poolStats.totalActive }}</div>
+            </div>
+          </a-col>
+          <a-col :span="6">
+            <div class="pool-mini-kpi">
+              <div class="pool-mini-label">空闲连接</div>
+              <div class="pool-mini-val" style="color: #00b42a">{{ poolStats.totalIdle }}</div>
+            </div>
+          </a-col>
+          <a-col :span="6">
+            <div class="pool-mini-kpi">
+              <div class="pool-mini-label">等待线程</div>
+              <div class="pool-mini-val" :style="{ color: poolStats.totalAwaiting > 0 ? '#f53f3f' : 'var(--dmp-text)' }">
+                {{ poolStats.totalAwaiting }}
+              </div>
+            </div>
+          </a-col>
+        </a-row>
+
+        <div style="display: flex; justify-content: space-between; align-items: center">
+          <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+            修改数据源凭证或停用数据源时会自动驱逐旧池；也可在此按池精准重置。
+          </span>
+          <a-space size="mini">
+            <a-button size="small" :loading="poolLoading" @click="loadPoolStats">刷新指标</a-button>
+            <a-popconfirm content="确认清空全部外部 JDBC 连接池缓存？下次查询将按需重建。" @ok="evictAllPools">
+              <a-button size="small" status="danger" :disabled="!poolStats.items.length">清空全部连接池</a-button>
+            </a-popconfirm>
+          </a-space>
+        </div>
+
+        <a-table
+          :data="poolStats.items"
+          :loading="poolLoading"
+          :pagination="false"
+          size="small"
+          :bordered="{ wrapper: true, cell: false }"
+        >
+          <template #columns>
+            <a-table-column title="池名称" data-index="poolName" :width="135" />
+            <a-table-column title="JDBC URL" data-index="jdbcUrl" ellipsis tooltip />
+            <a-table-column title="活跃 / 总计 / 上限" :width="140">
+              <template #cell="{ record }">
+                <a-tag :color="record.activeConnections > 0 ? 'arcoblue' : 'green'" size="small" bordered>
+                  {{ record.activeConnections }} / {{ record.totalConnections }} / {{ record.maxPoolSize }}
+                </a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="等待" data-index="threadsAwaiting" :width="65" />
+            <a-table-column title="创建时间" data-index="createdAt" :width="155" />
+            <a-table-column title="操作" :width="75">
+              <template #cell="{ record }">
+                <a-button size="mini" status="warning" @click="evictPoolByName(record.poolName)">重置</a-button>
+              </template>
+            </a-table-column>
+          </template>
+        </a-table>
+        <a-empty v-if="!poolLoading && !poolStats.items.length" description="当前无已建立的外部 JDBC 连接池（首次查询或探活外部库时按需创建）" />
+      </a-space>
+    </a-drawer>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
-import { Message } from '@arco-design/web-vue';
+import { Message, Modal } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 
 interface EnginePreset {
@@ -1332,11 +1634,288 @@ function exportDebugCsv() {
   URL.revokeObjectURL(url);
 }
 
-onMounted(async () => {
-  await loadList();
-  if (items.value.length) {
-    probeAll();
+const infraBrowserVisible = ref(false);
+const infraBrowserDs = ref<any>(null);
+const infraFilter = ref('');
+const infraItems = ref<any[]>([]);
+const infraListLoading = ref(false);
+const selectedInfraKey = ref('');
+const selectedInfraItem = ref<any>(null);
+const infraRightTab = ref<'schema' | 'sample'>('schema');
+const infraDetailRows = ref<any[]>([]);
+const infraDetailLoading = ref(false);
+const infraSampleRows = ref<any[]>([]);
+const infraSampleLoading = ref(false);
+
+const infraEngineType = computed(() => {
+  const e = String(infraBrowserDs.value?.engine_type || '').toLowerCase();
+  if (e === 'elasticsearch' || e === 'es') return 'es';
+  if (e === 'kafka') return 'kafka';
+  if (e === 'redis') return 'redis';
+  return 's3';
+});
+
+const infraBrowserTitle = computed(() => {
+  const map: Record<string, string> = {
+    es: 'Elasticsearch 索引与 Mapping 浏览器',
+    kafka: 'Kafka Topic 与分区浏览器',
+    redis: 'Redis Key 与键值浏览器',
+    s3: 'S3 / MinIO 对象文件浏览器',
+  };
+  return `${map[infraEngineType.value] || '非 SQL 结构浏览器'} · ${infraBrowserDs.value?.name || ''} (${infraBrowserDs.value?.code || ''})`;
+});
+
+const infraLeftTitle = computed(() => ({
+  es: '索引列表',
+  kafka: 'Topic 列表',
+  redis: 'Key 列表',
+  s3: '对象文件',
+}[infraEngineType.value] || '对象列表'));
+
+const infraFilterPlaceholder = computed(() => ({
+  es: '筛选索引名称...',
+  kafka: '筛选 Topic 名称...',
+  redis: '输入 Key 匹配模式（如 user:*），回车检索',
+  s3: '输入对象前缀 Prefix（如 raw/），回车检索',
+}[infraEngineType.value] || '筛选...'));
+
+const infraEmptyHint = computed(() => ({
+  es: '未探测到索引（请确认 ES 节点连通）',
+  kafka: '未探测到 Topic（请确认 Kafka Broker 连通）',
+  redis: '未扫描到匹配的 Key',
+  s3: '未列举到对象文件（需桶支持 S3 ListObjectsV2）',
+}[infraEngineType.value] || '暂无数据'));
+
+function infraItemKey(item: any): string {
+  if (infraEngineType.value === 'es') return String(item.index || '');
+  if (infraEngineType.value === 'kafka') return String(item.topic || '');
+  if (infraEngineType.value === 'redis') return String(item.key || '');
+  return String(item.key || '');
+}
+
+const filteredInfraItems = computed(() => {
+  if (infraEngineType.value === 'redis' || infraEngineType.value === 's3') return infraItems.value;
+  const kw = infraFilter.value.trim().toLowerCase();
+  return kw ? infraItems.value.filter((it) => infraItemKey(it).toLowerCase().includes(kw)) : infraItems.value;
+});
+
+const infraSampleCols = computed(() =>
+  infraSampleRows.value.length ? Object.keys(infraSampleRows.value[0]).map((k) => ({ title: k, dataIndex: k, ellipsis: true, tooltip: true })) : []
+);
+
+async function openInfraBrowser(record: any) {
+  infraBrowserDs.value = record;
+  infraFilter.value = String(record.engine_type).toLowerCase() === 'redis' ? '*' : '';
+  infraItems.value = [];
+  selectedInfraKey.value = '';
+  selectedInfraItem.value = null;
+  infraDetailRows.value = [];
+  infraSampleRows.value = [];
+  infraRightTab.value = 'schema';
+  infraBrowserVisible.value = true;
+  await loadInfraItems();
+}
+
+async function onInfraFilterSearch() {
+  if (infraEngineType.value === 'redis' || infraEngineType.value === 's3') {
+    await loadInfraItems();
   }
+}
+
+async function loadInfraItems() {
+  if (!infraBrowserDs.value) return;
+  infraListLoading.value = true;
+  try {
+    let cmd = 'LIST_INDICES';
+    if (infraEngineType.value === 'kafka') cmd = 'LIST_TOPICS';
+    else if (infraEngineType.value === 'redis') cmd = `SCAN_KEYS ${infraFilter.value.trim() || '*'} 80`;
+    else if (infraEngineType.value === 's3') cmd = infraFilter.value.trim() ? `LIST_OBJECTS ${infraFilter.value.trim()} 100` : 'LIST_OBJECTS * 100';
+    const res = await dmpApi.queryDatasource(infraBrowserDs.value.code, cmd);
+    infraItems.value = res.rows || [];
+    if (infraItems.value.length) {
+      await selectInfraItem(infraItems.value[0]);
+    } else {
+      selectedInfraKey.value = '';
+      selectedInfraItem.value = null;
+      infraDetailRows.value = [];
+      infraSampleRows.value = [];
+    }
+  } catch (e: any) {
+    infraItems.value = [];
+    Message.error(e.message || '加载结构列表失败');
+  } finally {
+    infraListLoading.value = false;
+  }
+}
+
+async function selectInfraItem(item: any) {
+  if (!infraBrowserDs.value) return;
+  const key = infraItemKey(item);
+  selectedInfraKey.value = key;
+  selectedInfraItem.value = item;
+  infraDetailRows.value = [];
+  infraSampleRows.value = [];
+
+  if (infraEngineType.value === 's3') {
+    if (item.format === 'parquet' || item.format === 'csv') {
+      await loadInfraSample();
+    }
+    return;
+  }
+
+  if (infraRightTab.value === 'sample' && (infraEngineType.value === 'es' || infraEngineType.value === 'kafka')) {
+    await loadInfraSample();
+    return;
+  }
+
+  infraDetailLoading.value = true;
+  try {
+    let cmd = '';
+    if (infraEngineType.value === 'es') cmd = `INSPECT_MAPPING ${key}`;
+    else if (infraEngineType.value === 'kafka') cmd = `INSPECT_TOPIC ${key}`;
+    else if (infraEngineType.value === 'redis') cmd = `INSPECT_KEY ${key}`;
+    const res = await dmpApi.queryDatasource(infraBrowserDs.value.code, cmd);
+    infraDetailRows.value = res.rows || [];
+  } catch (e: any) {
+    Message.error(e.message || '读取对象结构失败');
+  } finally {
+    infraDetailLoading.value = false;
+  }
+}
+
+async function onInfraTabChange(tabKey: string | number) {
+  if (tabKey === 'sample' && selectedInfraKey.value && !infraSampleRows.value.length) {
+    await loadInfraSample();
+  } else if (tabKey === 'schema' && selectedInfraItem.value && !infraDetailRows.value.length) {
+    await selectInfraItem(selectedInfraItem.value);
+  }
+}
+
+async function loadInfraSample() {
+  if (!infraBrowserDs.value || !selectedInfraKey.value) return;
+  infraSampleLoading.value = true;
+  try {
+    let cmd = '';
+    if (infraEngineType.value === 'es') cmd = `SEARCH ${selectedInfraKey.value} 20`;
+    else if (infraEngineType.value === 'kafka') cmd = `SAMPLE ${selectedInfraKey.value} 20`;
+    else if (infraEngineType.value === 's3') {
+      const fn = selectedInfraItem.value?.format === 'parquet' ? 'PREVIEW_PARQUET' : 'PREVIEW_CSV';
+      cmd = `${fn} ${selectedInfraItem.value?.s3_path || selectedInfraKey.value} 20`;
+    }
+    if (!cmd) return;
+    const res = await dmpApi.queryDatasource(infraBrowserDs.value.code, cmd);
+    infraSampleRows.value = res.rows || [];
+  } catch (e: any) {
+    infraSampleRows.value = [];
+    Message.error(e.message || '抽样预览失败');
+  } finally {
+    infraSampleLoading.value = false;
+  }
+}
+
+function jumpToInfraDiag() {
+  if (!infraBrowserDs.value) return;
+  const ds = infraBrowserDs.value;
+  const key = selectedInfraKey.value;
+  if (infraEngineType.value === 'es') debugSql.value = key ? `SEARCH ${key} 20` : 'CLUSTER_HEALTH';
+  else if (infraEngineType.value === 'kafka') debugSql.value = key ? `SAMPLE ${key} 20` : 'LIST_TOPICS';
+  else if (infraEngineType.value === 'redis') debugSql.value = key ? `INSPECT_KEY ${key}` : 'SCAN_KEYS * 50';
+  else if (infraEngineType.value === 's3') {
+    debugSql.value = selectedInfraItem.value?.format === 'parquet'
+      ? `PREVIEW_PARQUET ${selectedInfraItem.value.s3_path} 20`
+      : selectedInfraItem.value?.format === 'csv'
+        ? `PREVIEW_CSV ${selectedInfraItem.value.s3_path} 20`
+        : 'LIST_OBJECTS * 50';
+  }
+  infraBrowserVisible.value = false;
+  openSqlDrawer(ds, true);
+}
+
+const poolDrawerVisible = ref(false);
+const poolLoading = ref(false);
+const poolStats = reactive({
+  maxPools: 64,
+  poolCount: 0,
+  totalActive: 0,
+  totalIdle: 0,
+  totalConnections: 0,
+  totalAwaiting: 0,
+  items: [] as any[],
+});
+
+async function openPoolDrawer() {
+  poolDrawerVisible.value = true;
+  await loadPoolStats();
+}
+
+async function loadPoolStats() {
+  poolLoading.value = true;
+  try {
+    const res = await dmpApi.listJdbcPools();
+    Object.assign(poolStats, res);
+  } catch (e: any) {
+    Message.error(e.message || '加载连接池监控失败');
+  } finally {
+    poolLoading.value = false;
+  }
+}
+
+async function evictPoolByName(poolName: string) {
+  try {
+    const res = await dmpApi.evictJdbcPools({ poolName });
+    Message.success(`已重置连接池 ${poolName}（释放 ${res.evicted} 个）`);
+    await loadPoolStats();
+  } catch (e: any) {
+    Message.error(e.message || '重置连接池失败');
+  }
+}
+
+async function evictPoolByCode(code: string) {
+  try {
+    const res = await dmpApi.evictJdbcPools({ code });
+    Message.success(res.evicted > 0 ? `已释放 ${code} 的 ${res.evicted} 个连接池缓存` : `${code} 当前无活跃连接池缓存`);
+    if (poolDrawerVisible.value) await loadPoolStats();
+  } catch (e: any) {
+    Message.error(e.message || '重置连接池失败');
+  }
+}
+
+async function evictAllPools() {
+  try {
+    const res = await dmpApi.evictJdbcPools({});
+    Message.success(`已清空全部连接池（共释放 ${res.evicted} 个）`);
+    await loadPoolStats();
+  } catch (e: any) {
+    Message.error(e.message || '清空连接池失败');
+  }
+}
+
+async function toggleDsStatus(record: any) {
+  const nextStatus = record.status === 'disabled' ? 'active' : 'disabled';
+  try {
+    await dmpApi.updateDatasourceStatus(record.code, nextStatus);
+    Message.success(nextStatus === 'disabled' ? `已停用 ${record.code}（暂停定时巡检并释放连接池）` : `已重新启用 ${record.code}`);
+    await loadList();
+  } catch (e: any) {
+    Message.error(e.message || '切换状态失败');
+  }
+}
+
+function confirmRemoveDs(record: any) {
+  Modal.warning({
+    title: `确认删除数据源 · ${record.code}`,
+    content: '若该数据源仍被下游同步、CDC、Kafka 流或对账规则引用，系统将自动阻断删除。',
+    hideCancel: false,
+    okText: '确认删除',
+    cancelText: '取消',
+    okButtonProps: { status: 'danger' },
+    onOk: () => removeDs(record.code),
+  });
+}
+
+onMounted(async () => {
+  // 直接展示数据库持久化的巡检状态，避免每次进入页面全量阻塞探活
+  await loadList();
 });
 </script>
 
@@ -1561,5 +2140,21 @@ onMounted(async () => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.pool-mini-kpi {
+  background: var(--dmp-surface-subtle);
+  border: 1px solid var(--dmp-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.pool-mini-label {
+  font-size: 11.5px;
+  color: var(--dmp-text-secondary);
+}
+.pool-mini-val {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--dmp-text);
+  margin-top: 2px;
 }
 </style>

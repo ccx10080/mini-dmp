@@ -4,6 +4,7 @@ import com.minidmp.datasource.DatasourceHealthMonitorService;
 import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.DynamicJdbcDriverManager;
 import com.minidmp.datasource.model.DatasourceRequest;
+import com.minidmp.engine.JdbcConnectionPoolManager;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -22,13 +23,38 @@ public class DatasourceController {
     private final DatasourceService service;
     private final DatasourceHealthMonitorService healthMonitor;
     private final DynamicJdbcDriverManager driverManager;
+    private final JdbcConnectionPoolManager poolManager;
 
     public DatasourceController(DatasourceService service,
                                 DatasourceHealthMonitorService healthMonitor,
-                                DynamicJdbcDriverManager driverManager) {
+                                DynamicJdbcDriverManager driverManager,
+                                JdbcConnectionPoolManager poolManager) {
         this.service = service;
         this.healthMonitor = healthMonitor;
         this.driverManager = driverManager;
+        this.poolManager = poolManager;
+    }
+
+    @GetMapping("/pools")
+    public Map<String, Object> listPools() {
+        return ok(poolManager.getPoolStats());
+    }
+
+    @PostMapping("/pools/evict")
+    public Map<String, Object> evictPools(@RequestBody(required = false) Map<String, String> body) {
+        int evicted;
+        if (body == null || body.isEmpty()) {
+            evicted = poolManager.evictAll();
+        } else if (body.get("code") != null && !body.get("code").isBlank()) {
+            evicted = service.evictPoolByCode(body.get("code"));
+        } else if (body.get("poolName") != null && !body.get("poolName").isBlank()) {
+            evicted = poolManager.evictByPoolName(body.get("poolName"));
+        } else if (body.get("jdbcUrl") != null && !body.get("jdbcUrl").isBlank()) {
+            evicted = poolManager.evictByUrl(body.get("jdbcUrl"));
+        } else {
+            evicted = poolManager.evictAll();
+        }
+        return ok(Map.of("evicted", evicted, "remaining", poolManager.activePoolCount()));
     }
 
     @GetMapping("/drivers")
@@ -59,6 +85,12 @@ public class DatasourceController {
     @PutMapping("/{code}")
     public Map<String, Object> update(@PathVariable String code, @Valid @RequestBody DatasourceRequest req) {
         return ok(service.modify(code, req));
+    }
+
+    @PatchMapping("/{code}/status")
+    public Map<String, Object> updateStatus(@PathVariable String code, @RequestBody Map<String, String> body) {
+        String status = body == null ? "active" : body.getOrDefault("status", "active");
+        return ok(service.updateStatus(code, status));
     }
 
     @DeleteMapping("/{code}")

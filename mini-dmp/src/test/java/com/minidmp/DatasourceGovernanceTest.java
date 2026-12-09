@@ -187,4 +187,117 @@ class DatasourceGovernanceTest {
         assertEquals(0, poolMgr.activePoolCount(), "按 URL 驱逐后连接池应关闭并清空");
         poolMgr.closeAll();
     }
+
+    @Test
+    void testItem5_ModifyEvictsPoolAndDisabledSkipsHealthProbeAndPoolStats() {
+        com.minidmp.engine.JdbcConnectionPoolManager poolMgr = new com.minidmp.engine.JdbcConnectionPoolManager();
+        com.minidmp.engine.JdbcQueryEngine jdbcEngine = new com.minidmp.engine.JdbcQueryEngine(poolMgr);
+        CryptoService crypto = new CryptoService("mini-dmp-ut-secret-key-32bytes!!");
+        QueryEngineRouter router = new QueryEngineRouter(List.of(jdbcEngine));
+        DatasourceService svc = new DatasourceService(jdbc, new ObjectMapper(), crypto, router, poolMgr);
+        svc.initSchemaExtensions();
+
+        String h2Url = "jdbc:h2:mem:ut_evict_" + UUID.randomUUID().toString().replace("-", "") + ";DB_CLOSE_DELAY=-1";
+        DatasourceRequest req = new DatasourceRequest();
+        req.setCode("ds_ut_pool_evict");
+        req.setName("连接池驱逐与启停测试");
+        req.setEngineType("h2");
+        req.setJdbcUrl(h2Url);
+        req.setUsername("sa");
+        req.setPassword("");
+        svc.register(req);
+
+        // 1. 探活建池并检查连接池统计指标
+        Map<String, Object> probeRes = svc.probeByCode("ds_ut_pool_evict");
+        assertEquals(Boolean.TRUE, probeRes.get("success"));
+        Map<String, Object> stats = poolMgr.getPoolStats();
+        assertEquals(1, ((Number) stats.get("poolCount")).intValue());
+        assertTrue(((Number) stats.get("totalConnections")).intValue() >= 1);
+
+        // 2. 修改配置后，旧连接池应被自动驱逐
+        req.setName("连接池驱逐与启停测试(已改名)");
+        svc.modify("ds_ut_pool_evict", req);
+        assertEquals(0, poolMgr.activePoolCount(), "修改数据源配置后应自动驱逐旧 HikariCP 连接池");
+
+        // 3. 停用数据源后，probeAllAndRecord 应自动跳过它
+        svc.probeByCode("ds_ut_pool_evict");
+        assertEquals(1, poolMgr.activePoolCount());
+        Map<String, Object> disabledRow = svc.updateStatus("ds_ut_pool_evict", "disabled");
+        assertEquals("disabled", disabledRow.get("status"));
+        assertEquals(0, poolMgr.activePoolCount(), "停用数据源时应自动释放连接池");
+
+        com.minidmp.scheduler.AlertNotificationService alertSvc =
+                new com.minidmp.scheduler.AlertNotificationService(jdbc, new ObjectMapper());
+        alertSvc.initTablesAndSeed();
+        com.minidmp.datasource.DatasourceHealthMonitorService monitor =
+                new com.minidmp.datasource.DatasourceHealthMonitorService(jdbc, svc, alertSvc);
+        monitor.initHealthTables();
+
+        Map<String, Object> batch = monitor.probeAllAndRecord();
+        assertEquals(0, ((Number) batch.get("total")).intValue(), "已停用数据源不应参与巡检");
+        assertEquals(1, ((Number) batch.get("skippedDisabled")).intValue());
+
+        // 4. 重新启用后可正常参与巡检
+        svc.updateStatus("ds_ut_pool_evict", "active");
+        Map<String, Object> batch2 = monitor.probeAllAndRecord();
+        assertEquals(1, ((Number) batch2.get("healthy")).intValue());
+
+        poolMgr.closeAll();
+    }
+
+    @Test
+    void testItem6_NonSqlStructureBrowserParsers() throws Exception {
+        com.minidmp.engine.ExternalStorageEngine ext = new com.minidmp.engine.ExternalStorageEngine(null);
+
+        // 1. ES Mapping 嵌套字段扁平化解析
+        String esMappingJson = """
+            {
+              "orders_idx": {
+                "mappings": {
+                  "properties": {
+                    "order_id": { "type": "keyword" },
+                    "pay_amount": { "type": "double" },
+                    "buyer": {
+                      "properties": {
+                        "name": { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+                        "city": { "type": "keyword" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """;
+        List<Map<String, Object>> fields = ext.parseEsMappingResponse(esMappingJson);
+        assertEquals(5, fields.size());
+        assertTrue(fields.stream().anyMatch(f -> "buyer.name".equals(f.get("field")) && "text".equals(f.get("type"))));
+        assertTrue(fields.stream().anyMatch(f -> "order_id".equals(f.get("field")) && "keyword".equals(f.get("type"))));
+
+        // 2. S3 ListObjectsV2 XML 解析
+        String s3Xml = """
+            <ListBucketResult>
+              <Name>dmp-datalake</Name>
+              <Contents>
+                <Key>raw/</Key>
+                <Size>0</Size>
+                <LastModified>2026-12-09T10:00:00Z</LastModified>
+              </Contents>
+              <Contents>
+                <Key>raw/orders_2026.parquet</Key>
+                <Size>204800</Size>
+                <LastModified>2026-12-09T10:05:00Z</LastModified>
+              </Contents>
+              <Contents>
+                <Key>raw/users.csv</Key>
+                <Size>4096</Size>
+                <LastModified>2026-12-09T10:06:00Z</LastModified>
+              </Contents>
+            </ListBucketResult>
+            """;
+        List<Map<String, Object>> objs = ext.parseS3ListObjectsXml(s3Xml, "dmp-datalake");
+        assertEquals(2, objs.size(), "应过滤目录占位符仅保留对象文件");
+        assertEquals("parquet", objs.get(0).get("format"));
+        assertEquals("s3://dmp-datalake/raw/orders_2026.parquet", objs.get(0).get("s3_path"));
+        assertEquals("csv", objs.get(1).get("format"));
+    }
 }

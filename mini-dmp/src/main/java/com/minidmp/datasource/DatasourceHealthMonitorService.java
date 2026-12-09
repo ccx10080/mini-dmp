@@ -113,7 +113,12 @@ public class DatasourceHealthMonitorService {
     }
 
     public Map<String, Object> probeAllAndRecord() {
-        List<String> codes = jdbcTemplate.queryForList("SELECT code FROM dmp_datasource ORDER BY id ASC", String.class);
+        List<String> codes = jdbcTemplate.queryForList(
+                "SELECT code FROM dmp_datasource WHERE LOWER(COALESCE(status, 'active')) <> 'disabled' ORDER BY id ASC",
+                String.class);
+        Integer disabledCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM dmp_datasource WHERE LOWER(COALESCE(status, 'active')) = 'disabled'",
+                Integer.class);
         int healthy = 0;
         int failed = 0;
         List<Map<String, Object>> items = new ArrayList<>();
@@ -133,6 +138,7 @@ public class DatasourceHealthMonitorService {
         summary.put("total", codes.size());
         summary.put("healthy", healthy);
         summary.put("failed", failed);
+        summary.put("skippedDisabled", disabledCount == null ? 0 : disabledCount);
         summary.put("items", items);
         return summary;
     }

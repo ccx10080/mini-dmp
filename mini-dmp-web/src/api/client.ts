@@ -40,12 +40,32 @@ export const dmpApi = {
   createDatasource: (body: any) => apiRequest('/api/v1/datasources', { method: 'POST', body: JSON.stringify(body) }),
   updateDatasource: (code: string, body: any) =>
     apiRequest(`/api/v1/datasources/${encodeURIComponent(code)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  updateDatasourceStatus: (code: string, status: 'active' | 'disabled') =>
+    apiRequest(`/api/v1/datasources/${encodeURIComponent(code)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
   deleteDatasource: (code: string) => apiRequest(`/api/v1/datasources/${code}`, { method: 'DELETE' }),
   getDatasourceReferences: (code: string) =>
     apiRequest<{ count: number; items: any[] }>(`/api/v1/datasources/${encodeURIComponent(code)}/references`),
   probeAllDatasources: () => apiRequest<any>('/api/v1/datasources/probe-all', { method: 'POST' }),
   listDatasourceHealthHistory: (code: string, limit = 30) =>
     apiRequest<{ items: any[] }>(`/api/v1/datasources/${encodeURIComponent(code)}/health-history?limit=${limit}`),
+  listJdbcPools: () =>
+    apiRequest<{
+      maxPools: number;
+      poolCount: number;
+      totalActive: number;
+      totalIdle: number;
+      totalConnections: number;
+      totalAwaiting: number;
+      items: any[];
+    }>('/api/v1/datasources/pools'),
+  evictJdbcPools: (body?: { code?: string; poolName?: string; jdbcUrl?: string }) =>
+    apiRequest<{ evicted: number; remaining: number }>('/api/v1/datasources/pools/evict', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
   listJdbcDrivers: () =>
     apiRequest<{ driversDir: string; pluginJars: any[]; activeDrivers: any[] }>('/api/v1/datasources/drivers'),
   uploadJdbcDriver: async (file: File) => {
