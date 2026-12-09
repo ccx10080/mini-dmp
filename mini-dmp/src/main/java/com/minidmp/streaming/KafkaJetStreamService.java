@@ -18,11 +18,13 @@ import com.minidmp.config.DuckDbConfig;
 import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.model.DatasourceConfig;
 import com.minidmp.engine.DuckDbQueryEngine;
+import com.minidmp.scheduler.AlertNotificationService;
 import jakarta.annotation.PostConstruct;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -45,6 +47,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -67,28 +70,47 @@ public class KafkaJetStreamService {
     private static final Set<String> ALLOWED_TYPES = Set.of("VARCHAR", "BIGINT", "DOUBLE", "BOOLEAN", "DATE", "TIMESTAMP");
     private static final ObjectMapper SHARED_MAPPER = new ObjectMapper();
 
-    // 静态桥接供 Hazelcast Jet 序列化 Sink 安全获取当前节点复用的 DuckDB 与元数据库连接
+    // 静态桥接供 Hazelcast Jet 序列化 Sink 安全获取当前节点复用的 DuckDB、元数据库与告警服务
     private static volatile DuckDbConfig duckDbBridge;
     private static volatile JdbcTemplate metaJdbcBridge;
+    private static volatile AlertNotificationService alertBridge;
+    private static final ConcurrentHashMap<String, Long> LAST_ALERT_MS = new ConcurrentHashMap<>();
 
     private final JdbcTemplate metaJdbc;
     private final HazelcastInstance hazelcastInstance;
     private final DuckDbConfig duckDbConfig;
     private final DuckDbQueryEngine duckDbQueryEngine;
     private final DatasourceService datasourceService;
+    private final AlertNotificationService alertNotificationService;
 
     public KafkaJetStreamService(JdbcTemplate metaJdbc,
                                  HazelcastInstance hazelcastInstance,
                                  DuckDbConfig duckDbConfig,
                                  DuckDbQueryEngine duckDbQueryEngine,
                                  DatasourceService datasourceService) {
+        this(metaJdbc, hazelcastInstance, duckDbConfig, duckDbQueryEngine, datasourceService, null);
+    }
+
+    @Autowired
+    public KafkaJetStreamService(JdbcTemplate metaJdbc,
+                                 HazelcastInstance hazelcastInstance,
+                                 DuckDbConfig duckDbConfig,
+                                 DuckDbQueryEngine duckDbQueryEngine,
+                                 DatasourceService datasourceService,
+                                 AlertNotificationService alertNotificationService) {
         this.metaJdbc = metaJdbc;
         this.hazelcastInstance = hazelcastInstance;
         this.duckDbConfig = duckDbConfig;
         this.duckDbQueryEngine = duckDbQueryEngine;
         this.datasourceService = datasourceService;
+        this.alertNotificationService = alertNotificationService;
         duckDbBridge = duckDbConfig;
         metaJdbcBridge = metaJdbc;
+        alertBridge = alertNotificationService;
+    }
+
+    public static void resetAlertThrottle() {
+        LAST_ALERT_MS.clear();
     }
 
     @PostConstruct
@@ -106,6 +128,8 @@ public class KafkaJetStreamService {
                 field_mappings    TEXT DEFAULT '[]',
                 keep_raw_payload  BOOLEAN NOT NULL DEFAULT TRUE,
                 dlq_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+                write_mode        VARCHAR(16) NOT NULL DEFAULT 'APPEND',
+                primary_key_col   VARCHAR(64),
                 status            VARCHAR(32) NOT NULL DEFAULT 'STOPPED',
                 jet_job_id        BIGINT,
                 ingested_rows     BIGINT NOT NULL DEFAULT 0,
@@ -120,6 +144,8 @@ public class KafkaJetStreamService {
             metaJdbc.execute("ALTER TABLE dmp_kafka_stream_job ADD COLUMN IF NOT EXISTS field_mappings TEXT DEFAULT '[]'");
             metaJdbc.execute("ALTER TABLE dmp_kafka_stream_job ADD COLUMN IF NOT EXISTS keep_raw_payload BOOLEAN NOT NULL DEFAULT TRUE");
             metaJdbc.execute("ALTER TABLE dmp_kafka_stream_job ADD COLUMN IF NOT EXISTS dlq_enabled BOOLEAN NOT NULL DEFAULT TRUE");
+            metaJdbc.execute("ALTER TABLE dmp_kafka_stream_job ADD COLUMN IF NOT EXISTS write_mode VARCHAR(16) NOT NULL DEFAULT 'APPEND'");
+            metaJdbc.execute("ALTER TABLE dmp_kafka_stream_job ADD COLUMN IF NOT EXISTS primary_key_col VARCHAR(64)");
             metaJdbc.execute("ALTER TABLE dmp_kafka_stream_job ADD COLUMN IF NOT EXISTS dlq_rows BIGINT NOT NULL DEFAULT 0");
         } catch (Exception e) {
             log.debug("Kafka stream column migration check: {}", e.getMessage());
@@ -230,11 +256,26 @@ public class KafkaJetStreamService {
         int batchSize = Math.min(Math.max(toInt(req.get("batchSize"), 100), 1), 5000);
         boolean keepRawPayload = req.get("keepRawPayload") == null || Boolean.parseBoolean(String.valueOf(req.get("keepRawPayload")));
         boolean dlqEnabled = req.get("dlqEnabled") == null || Boolean.parseBoolean(String.valueOf(req.get("dlqEnabled")));
+        String writeMode = "UPSERT".equalsIgnoreCase(str(req.get("writeMode"))) ? "UPSERT" : "APPEND";
+        String primaryKeyCol = str(req.get("primaryKeyCol"));
         List<FieldExtractionRule> rules = normalizeFieldRules(req.get("fieldMappings"));
         String mappingsJson = serializeRules(rules);
 
         if (kafkaDsCode.isBlank() || topic.isBlank()) {
             throw new IllegalArgumentException("kafkaDsCode 和 topic 不能为空");
+        }
+        if ("UPSERT".equals(writeMode)) {
+            if (primaryKeyCol.isBlank() || !SAFE_COL.matcher(primaryKeyCol).matches()) {
+                throw new IllegalArgumentException("UPSERT 幂等模式必须指定合法的主键列名 primaryKeyCol");
+            }
+            final String pkCandidate = primaryKeyCol;
+            boolean validPk = "kafka_key".equalsIgnoreCase(pkCandidate)
+                    || rules.stream().anyMatch(r -> pkCandidate.equalsIgnoreCase(r.getTargetCol()));
+            if (!validPk) {
+                throw new IllegalArgumentException("UPSERT 主键列 [" + pkCandidate + "] 必须为 kafka_key 或已配置的拆列目标字段");
+            }
+        } else {
+            primaryKeyCol = primaryKeyCol.isBlank() ? null : primaryKeyCol;
         }
         if (!targetTable.contains(".")) {
             targetTable = "ods." + targetTable;
@@ -246,18 +287,18 @@ public class KafkaJetStreamService {
                 UPDATE dmp_kafka_stream_job
                 SET job_name = ?, kafka_ds_code = ?, topic = ?, consumer_group = ?, target_table = ?,
                     auto_offset_reset = ?, batch_size = ?, field_mappings = ?, keep_raw_payload = ?, dlq_enabled = ?,
-                    updated_at = CURRENT_TIMESTAMP
+                    write_mode = ?, primary_key_col = ?, updated_at = CURRENT_TIMESTAMP
                 WHERE job_code = ?
                 """, jobName, kafkaDsCode, topic, consumerGroup, targetTable, offsetReset, batchSize,
-                    mappingsJson, keepRawPayload, dlqEnabled, jobCode);
+                    mappingsJson, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol, jobCode);
         } else {
             metaJdbc.update("""
                 INSERT INTO dmp_kafka_stream_job
                 (job_code, job_name, kafka_ds_code, topic, consumer_group, target_table, auto_offset_reset, batch_size,
-                 field_mappings, keep_raw_payload, dlq_enabled, status, ingested_rows, dlq_rows, last_message)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'STOPPED', 0, 0, '已创建，等待启动')
+                 field_mappings, keep_raw_payload, dlq_enabled, write_mode, primary_key_col, status, ingested_rows, dlq_rows, last_message)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'STOPPED', 0, 0, '已创建，等待启动')
                 """, jobCode, jobName, kafkaDsCode, topic, consumerGroup, targetTable, offsetReset, batchSize,
-                    mappingsJson, keepRawPayload, dlqEnabled);
+                    mappingsJson, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol);
         }
         return enrichJobRow(getJobRow(jobCode));
     }
@@ -278,6 +319,8 @@ public class KafkaJetStreamService {
         List<FieldExtractionRule> rules = parseFieldRules(jobRow.get("field_mappings"));
         boolean keepRawPayload = jobRow.get("keep_raw_payload") == null || Boolean.TRUE.equals(jobRow.get("keep_raw_payload"));
         boolean dlqEnabled = jobRow.get("dlq_enabled") == null || Boolean.TRUE.equals(jobRow.get("dlq_enabled"));
+        String writeMode = jobRow.get("write_mode") == null ? "APPEND" : String.valueOf(jobRow.get("write_mode")).toUpperCase(Locale.ROOT);
+        String primaryKeyCol = jobRow.get("primary_key_col") == null ? "" : String.valueOf(jobRow.get("primary_key_col")).trim();
 
         String engineType;
         DatasourceConfig ds;
@@ -309,13 +352,23 @@ public class KafkaJetStreamService {
                         ),
                         topic))
                 .withoutTimestamps()
-                .writeTo(buildDuckDbOdsSink(jobCode, targetTable, defaultJdbcUrl, batchSize, rules, keepRawPayload, dlqEnabled));
+                .writeTo(buildDuckDbOdsSink(jobCode, targetTable, defaultJdbcUrl, batchSize, rules, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol));
 
         JobConfig cfg = new JobConfig().setName("kafka-jet-" + jobCode + "-" + System.currentTimeMillis());
-        Job jetJob = hazelcastInstance.getJet().newJob(p, cfg);
+        Job jetJob;
+        try {
+            jetJob = hazelcastInstance.getJet().newJob(p, cfg);
+        } catch (Exception ex) {
+            notifyKafkaAlert("KAFKA_STREAM", jobCode,
+                    "Kafka 流任务启动失败: " + jobCode,
+                    String.format("流任务 %s (Topic=%s -> %s) 提交 Jet 失败：%s", jobCode, topic, targetTable, ex.getMessage()),
+                    0L);
+            throw ex;
+        }
 
-        String msg = String.format("Hazelcast Jet 流任务已提交（JobId=%d，拆列=%d，DLQ=%s，Topic=%s -> %s）",
-                jetJob.getId(), rules.size(), dlqEnabled ? "ON" : "OFF", topic, targetTable);
+        String msg = String.format("Hazelcast Jet 流任务已提交（JobId=%d，写入=%s%s，拆列=%d，DLQ=%s，Topic=%s -> %s）",
+                jetJob.getId(), writeMode, "UPSERT".equals(writeMode) ? "(" + primaryKeyCol + ")" : "",
+                rules.size(), dlqEnabled ? "ON" : "OFF", topic, targetTable);
         metaJdbc.update("UPDATE dmp_kafka_stream_job SET status = 'RUNNING', jet_job_id = ?, last_message = ?, updated_at = CURRENT_TIMESTAMP WHERE job_code = ?",
                 jetJob.getId(), msg, jobCode);
         log.info("Started Hazelcast Jet Kafka stream job {}: jetJobId={}", jobCode, jetJob.getId());
@@ -355,6 +408,8 @@ public class KafkaJetStreamService {
         List<FieldExtractionRule> rules = parseFieldRules(jobRow.get("field_mappings"));
         boolean keepRawPayload = jobRow.get("keep_raw_payload") == null || Boolean.TRUE.equals(jobRow.get("keep_raw_payload"));
         boolean dlqEnabled = jobRow.get("dlq_enabled") == null || Boolean.TRUE.equals(jobRow.get("dlq_enabled"));
+        String writeMode = jobRow.get("write_mode") == null ? "APPEND" : String.valueOf(jobRow.get("write_mode")).toUpperCase(Locale.ROOT);
+        String primaryKeyCol = jobRow.get("primary_key_col") == null ? "" : String.valueOf(jobRow.get("primary_key_col")).trim();
         String defaultJdbcUrl = duckDbConfig.getDefaultJdbcUrl();
 
         long baseRows = jobRow.get("ingested_rows") instanceof Number n ? n.longValue() : 0L;
@@ -407,7 +462,7 @@ public class KafkaJetStreamService {
 
         Pipeline p = Pipeline.create();
         p.readFrom(simSource)
-                .writeTo(buildDuckDbOdsSink(jobCode, targetTable, defaultJdbcUrl, batchSize, rules, keepRawPayload, dlqEnabled));
+                .writeTo(buildDuckDbOdsSink(jobCode, targetTable, defaultJdbcUrl, batchSize, rules, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol));
 
         JobConfig cfg = new JobConfig().setName("kafka-jet-sim-" + jobCode + "-" + System.currentTimeMillis());
         Job jetJob = hazelcastInstance.getJet().newJob(p, cfg);
@@ -475,6 +530,8 @@ public class KafkaJetStreamService {
         String targetTable = String.valueOf(jobRow.get("target_table"));
         List<FieldExtractionRule> rules = parseFieldRules(jobRow.get("field_mappings"));
         boolean keepRawPayload = jobRow.get("keep_raw_payload") == null || Boolean.TRUE.equals(jobRow.get("keep_raw_payload"));
+        String writeMode = jobRow.get("write_mode") == null ? "APPEND" : String.valueOf(jobRow.get("write_mode")).toUpperCase(Locale.ROOT);
+        String primaryKeyCol = jobRow.get("primary_key_col") == null ? "" : String.valueOf(jobRow.get("primary_key_col")).trim();
 
         List<Map<String, Object>> candidates;
         if (dlqIds != null && !dlqIds.isEmpty()) {
@@ -500,8 +557,9 @@ public class KafkaJetStreamService {
         List<Map<String, Object>> errors = new ArrayList<>();
 
         try (Connection conn = openDuckDbConn(duckDbConfig.getDefaultJdbcUrl())) {
-            ensureTargetTableSchema(conn, targetTable, rules, keepRawPayload);
-            String insertSql = buildInsertSql(targetTable, rules, keepRawPayload);
+            ensureTargetTableSchema(conn, targetTable, rules, keepRawPayload, writeMode, primaryKeyCol);
+            String writeSql = buildWriteSql(targetTable, rules, keepRawPayload, writeMode, primaryKeyCol);
+            String insertSql = buildWriteSql(targetTable, rules, keepRawPayload, "APPEND", null);
             Timestamp now = Timestamp.from(Instant.now());
 
             for (Map<String, Object> rec : candidates) {
@@ -518,10 +576,8 @@ public class KafkaJetStreamService {
                 );
                 try {
                     List<Object> extracted = extractAndValidateRow(env.payload, rules);
-                    try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
-                        bindInsertParams(ps, env, extracted, rules, keepRawPayload, now);
-                        ps.executeUpdate();
-                    }
+                    executeSingleRowWrite(conn, targetTable, writeSql, insertSql, new ParsedRow(env, extracted),
+                            rules, keepRawPayload, writeMode, primaryKeyCol, now);
                     metaJdbc.update(
                             "UPDATE dmp_kafka_dlq_record SET raw_payload = ?, status = 'REPLAYED', replayed_at = CURRENT_TIMESTAMP WHERE id = ?",
                             payload, id);
@@ -559,7 +615,7 @@ public class KafkaJetStreamService {
     }
 
     /**
-     * 直接对一批 KafkaRecordEnvelope 执行 JSON Path 拆列、DuckDB 落仓与 DLQ 死信隔离（供单测与同步批量回放复用）。
+     * 直接对一批 KafkaRecordEnvelope 执行 JSON Path 拆列、DuckDB 落仓（支持 APPEND / 主键幂等 UPSERT）与 DLQ 死信隔离。
      */
     public Map<String, Object> processEnvelopeBatch(String jobCode, List<KafkaRecordEnvelope> records) {
         Map<String, Object> jobRow = getJobRow(jobCode);
@@ -567,9 +623,11 @@ public class KafkaJetStreamService {
         List<FieldExtractionRule> rules = parseFieldRules(jobRow.get("field_mappings"));
         boolean keepRawPayload = jobRow.get("keep_raw_payload") == null || Boolean.TRUE.equals(jobRow.get("keep_raw_payload"));
         boolean dlqEnabled = jobRow.get("dlq_enabled") == null || Boolean.TRUE.equals(jobRow.get("dlq_enabled"));
+        String writeMode = jobRow.get("write_mode") == null ? "APPEND" : String.valueOf(jobRow.get("write_mode")).toUpperCase(Locale.ROOT);
+        String primaryKeyCol = jobRow.get("primary_key_col") == null ? "" : String.valueOf(jobRow.get("primary_key_col")).trim();
 
         int[] counts = writeBatchWithDlq(jobCode, targetTable, duckDbConfig.getDefaultJdbcUrl(),
-                records, rules, keepRawPayload, dlqEnabled);
+                records, rules, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol);
         int written = counts[0];
         int dlq = counts[1];
 
@@ -597,9 +655,12 @@ public class KafkaJetStreamService {
                                            List<KafkaRecordEnvelope> batch,
                                            List<FieldExtractionRule> rules,
                                            boolean keepRawPayload,
-                                           boolean dlqEnabled) {
+                                           boolean dlqEnabled,
+                                           String writeMode,
+                                           String primaryKeyCol) {
         List<ParsedRow> validRows = new ArrayList<>();
         int dlqCount = 0;
+        String firstDlqReason = null;
         for (KafkaRecordEnvelope env : batch) {
             try {
                 List<Object> extracted = extractAndValidateRow(env.payload, rules);
@@ -609,41 +670,37 @@ public class KafkaJetStreamService {
                     throw new IllegalStateException("Kafka 消息解析失败且未启用 DLQ: " + ex.getMessage(), ex);
                 }
                 persistDlqRecord(jobCode, env, ex.getMessage());
+                if (firstDlqReason == null) firstDlqReason = ex.getMessage();
                 dlqCount++;
             }
+        }
+
+        boolean isUpsert = "UPSERT".equalsIgnoreCase(writeMode) && primaryKeyCol != null && !primaryKeyCol.isBlank();
+        if (isUpsert && validRows.size() > 1) {
+            validRows = deduplicateByPk(validRows, rules, primaryKeyCol);
         }
 
         int written = 0;
         if (!validRows.isEmpty()) {
             try (Connection conn = openDuckDbConn(fallbackJdbcUrl)) {
-                ensureTargetTableSchema(conn, targetTable, rules, keepRawPayload);
-                String sql = buildInsertSql(targetTable, rules, keepRawPayload);
-                Timestamp now = Timestamp.from(Instant.now());
-                try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                    for (ParsedRow pr : validRows) {
-                        bindInsertParams(ps, pr.env, pr.values, rules, keepRawPayload, now);
-                        ps.addBatch();
-                    }
-                    ps.executeBatch();
-                    written = validRows.size();
-                } catch (Exception batchEx) {
-                    if (!dlqEnabled) {
-                        throw batchEx;
-                    }
-                    for (ParsedRow pr : validRows) {
-                        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                            bindInsertParams(ps, pr.env, pr.values, rules, keepRawPayload, now);
-                            ps.executeUpdate();
-                            written++;
-                        } catch (Exception rowEx) {
-                            persistDlqRecord(jobCode, pr.env, "DuckDB 写入失败: " + rowEx.getMessage());
-                            dlqCount++;
-                        }
-                    }
-                }
+                ensureTargetTableSchema(conn, targetTable, rules, keepRawPayload, writeMode, primaryKeyCol);
+                int[] res = writeValidRows(conn, jobCode, targetTable, validRows, rules, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol);
+                written = res[0];
+                dlqCount += res[1];
             } catch (Exception e) {
+                notifyKafkaAlert("KAFKA_STREAM", jobCode,
+                        "Kafka 流写入 DuckDB 失败: " + jobCode,
+                        String.format("流任务 %s 写入目标表 %s 失败：%s", jobCode, targetTable, e.getMessage()),
+                        30_000L);
                 throw new IllegalStateException("Hazelcast Jet DuckDB Sink 写入失败 (" + targetTable + "): " + e.getMessage(), e);
             }
+        }
+        if (dlqCount > 0) {
+            notifyKafkaAlert("KAFKA_DLQ", jobCode,
+                    "Kafka 实时流死信拦截告警: " + jobCode,
+                    String.format("流任务 %s 写入 %s 时拦截 %d 条死信消息（首条原因：%s）",
+                            jobCode, targetTable, dlqCount, firstDlqReason == null ? "DuckDB 写入异常" : truncate(firstDlqReason, 160)),
+                    60_000L);
         }
         return new int[]{written, dlqCount};
     }
@@ -692,11 +749,13 @@ public class KafkaJetStreamService {
             int batchSize,
             List<FieldExtractionRule> rules,
             boolean keepRawPayload,
-            boolean dlqEnabled) {
+            boolean dlqEnabled,
+            String writeMode,
+            String primaryKeyCol) {
         ArrayList<FieldExtractionRule> serializableRules = new ArrayList<>(rules);
         return SinkBuilder.sinkBuilder("duckdb-ods-sink", ctx ->
                         new DuckDbSinkCtx(jobCode, targetTable, fallbackJdbcUrl, batchSize,
-                                serializableRules, keepRawPayload, dlqEnabled, ctx.hazelcastInstance()))
+                                serializableRules, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol, ctx.hazelcastInstance()))
                 .<KafkaRecordEnvelope>receiveFn((sinkCtx, item) -> {
                     sinkCtx.buffer.add(item);
                     if (sinkCtx.buffer.size() >= sinkCtx.batchSize) {
@@ -894,7 +953,13 @@ public class KafkaJetStreamService {
         try {
             return switch (dt) {
                 case "BIGINT" -> Long.parseLong(text.trim());
-                case "DOUBLE" -> Double.parseDouble(text.trim());
+                case "DOUBLE" -> {
+                    double d = Double.parseDouble(text.trim());
+                    if (Double.isNaN(d) || Double.isInfinite(d)) {
+                        throw new IllegalArgumentException("不允许非有限浮点数: " + text);
+                    }
+                    yield d;
+                }
                 case "BOOLEAN" -> {
                     String low = text.trim().toLowerCase(Locale.ROOT);
                     if ("true".equals(low) || "1".equals(low)) yield Boolean.TRUE;
@@ -921,18 +986,23 @@ public class KafkaJetStreamService {
     }
 
     private static void ensureTargetTableSchema(Connection conn, String targetTable,
-                                                List<FieldExtractionRule> rules, boolean keepRawPayload) throws Exception {
+                                                List<FieldExtractionRule> rules, boolean keepRawPayload,
+                                                String writeMode, String primaryKeyCol) throws Exception {
+        boolean isUpsert = "UPSERT".equalsIgnoreCase(writeMode) && primaryKeyCol != null && !primaryKeyCol.isBlank();
         String schema = targetTable.contains(".") ? targetTable.substring(0, targetTable.indexOf('.')) : "ods";
         StringBuilder ddl = new StringBuilder("CREATE TABLE IF NOT EXISTS ").append(targetTable).append(" (")
                 .append("kafka_topic VARCHAR, ")
                 .append("kafka_partition INT, ")
                 .append("kafka_offset BIGINT, ")
-                .append("kafka_key VARCHAR");
+                .append("kafka_key VARCHAR").append(isUpsert && "kafka_key".equalsIgnoreCase(primaryKeyCol) ? " PRIMARY KEY" : "");
         if (keepRawPayload) {
             ddl.append(", payload_json VARCHAR");
         }
         for (FieldExtractionRule r : rules) {
             ddl.append(", ").append(r.getTargetCol()).append(" ").append(r.getDataType());
+            if (isUpsert && primaryKeyCol.equalsIgnoreCase(r.getTargetCol())) {
+                ddl.append(" PRIMARY KEY");
+            }
         }
         ddl.append(", ingested_at TIMESTAMP)");
 
@@ -950,7 +1020,11 @@ public class KafkaJetStreamService {
         }
     }
 
-    private static String buildInsertSql(String targetTable, List<FieldExtractionRule> rules, boolean keepRawPayload) {
+    /**
+     * 构建写入 SQL：APPEND 模式使用普通 INSERT；UPSERT 模式使用 DuckDB 原生 ON CONFLICT (pk) DO UPDATE 幂等写入。
+     */
+    public static String buildWriteSql(String targetTable, List<FieldExtractionRule> rules,
+                                       boolean keepRawPayload, String writeMode, String primaryKeyCol) {
         List<String> cols = new ArrayList<>();
         cols.add("kafka_topic");
         cols.add("kafka_partition");
@@ -964,7 +1038,137 @@ public class KafkaJetStreamService {
         }
         cols.add("ingested_at");
         String placeholders = String.join(", ", cols.stream().map(c -> "?").toList());
-        return "INSERT INTO " + targetTable + " (" + String.join(", ", cols) + ") VALUES (" + placeholders + ")";
+        String baseInsert = "INSERT INTO " + targetTable + " (" + String.join(", ", cols) + ") VALUES (" + placeholders + ")";
+        if ("UPSERT".equalsIgnoreCase(writeMode) && primaryKeyCol != null && !primaryKeyCol.isBlank()) {
+            List<String> updates = new ArrayList<>();
+            for (String c : cols) {
+                if (!c.equalsIgnoreCase(primaryKeyCol)) {
+                    updates.add(c + " = EXCLUDED." + c);
+                }
+            }
+            if (!updates.isEmpty()) {
+                return baseInsert + " ON CONFLICT (" + primaryKeyCol + ") DO UPDATE SET " + String.join(", ", updates);
+            }
+        }
+        return baseInsert;
+    }
+
+    private static List<ParsedRow> deduplicateByPk(List<ParsedRow> rows, List<FieldExtractionRule> rules, String primaryKeyCol) {
+        LinkedHashMap<Object, ParsedRow> deduped = new LinkedHashMap<>();
+        int nullSeq = 0;
+        for (ParsedRow pr : rows) {
+            Object pkVal = extractPkValue(pr, rules, primaryKeyCol);
+            Object key = pkVal == null ? ("__NULL_PK__" + (nullSeq++)) : pkVal;
+            deduped.put(key, pr);
+        }
+        return new ArrayList<>(deduped.values());
+    }
+
+    private static Object extractPkValue(ParsedRow pr, List<FieldExtractionRule> rules, String primaryKeyCol) {
+        if ("kafka_key".equalsIgnoreCase(primaryKeyCol)) {
+            return pr.env.key;
+        }
+        for (int i = 0; i < rules.size(); i++) {
+            if (primaryKeyCol.equalsIgnoreCase(rules.get(i).getTargetCol())) {
+                return i < pr.values.size() ? pr.values.get(i) : null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isMissingConstraintError(Exception ex) {
+        String msg = ex.getMessage() == null ? "" : ex.getMessage().toLowerCase(Locale.ROOT);
+        return msg.contains("on conflict") || msg.contains("primary key") || msg.contains("unique") || msg.contains("constraint");
+    }
+
+    private static void executeSingleRowWrite(Connection conn, String targetTable, String writeSql, String insertSql,
+                                              ParsedRow pr, List<FieldExtractionRule> rules, boolean keepRawPayload,
+                                              String writeMode, String primaryKeyCol, Timestamp now) throws Exception {
+        boolean isUpsert = "UPSERT".equalsIgnoreCase(writeMode) && primaryKeyCol != null && !primaryKeyCol.isBlank();
+        try (PreparedStatement ps = conn.prepareStatement(writeSql)) {
+            bindInsertParams(ps, pr.env, pr.values, rules, keepRawPayload, now);
+            ps.executeUpdate();
+        } catch (Exception ex) {
+            if (isUpsert && isMissingConstraintError(ex)) {
+                Object pkVal = extractPkValue(pr, rules, primaryKeyCol);
+                if (pkVal != null) {
+                    try (PreparedStatement del = conn.prepareStatement("DELETE FROM " + targetTable + " WHERE " + primaryKeyCol + " = ?")) {
+                        del.setObject(1, pkVal);
+                        del.executeUpdate();
+                    }
+                }
+                try (PreparedStatement ins = conn.prepareStatement(insertSql)) {
+                    bindInsertParams(ins, pr.env, pr.values, rules, keepRawPayload, now);
+                    ins.executeUpdate();
+                }
+                return;
+            }
+            throw ex;
+        }
+    }
+
+    private static int[] writeValidRows(Connection conn, String jobCode, String targetTable,
+                                        List<ParsedRow> validRows, List<FieldExtractionRule> rules,
+                                        boolean keepRawPayload, boolean dlqEnabled,
+                                        String writeMode, String primaryKeyCol) throws Exception {
+        String writeSql = buildWriteSql(targetTable, rules, keepRawPayload, writeMode, primaryKeyCol);
+        String insertSql = buildWriteSql(targetTable, rules, keepRawPayload, "APPEND", null);
+        boolean isUpsert = "UPSERT".equalsIgnoreCase(writeMode) && primaryKeyCol != null && !primaryKeyCol.isBlank();
+        Timestamp now = Timestamp.from(Instant.now());
+        int written = 0;
+        int dlqCount = 0;
+        try (PreparedStatement ps = conn.prepareStatement(writeSql)) {
+            for (ParsedRow pr : validRows) {
+                bindInsertParams(ps, pr.env, pr.values, rules, keepRawPayload, now);
+                ps.addBatch();
+            }
+            ps.executeBatch();
+            written = validRows.size();
+        } catch (Exception batchEx) {
+            if (isUpsert && isMissingConstraintError(batchEx)) {
+                for (ParsedRow pr : validRows) {
+                    try {
+                        executeSingleRowWrite(conn, targetTable, writeSql, insertSql, pr, rules, keepRawPayload, writeMode, primaryKeyCol, now);
+                        written++;
+                    } catch (Exception rowEx) {
+                        if (!dlqEnabled) throw rowEx;
+                        persistDlqRecord(jobCode, pr.env, "DuckDB 幂等写入失败: " + rowEx.getMessage());
+                        dlqCount++;
+                    }
+                }
+            } else {
+                if (!dlqEnabled) throw batchEx;
+                for (ParsedRow pr : validRows) {
+                    try {
+                        executeSingleRowWrite(conn, targetTable, writeSql, insertSql, pr, rules, keepRawPayload, writeMode, primaryKeyCol, now);
+                        written++;
+                    } catch (Exception rowEx) {
+                        persistDlqRecord(jobCode, pr.env, "DuckDB 写入失败: " + rowEx.getMessage());
+                        dlqCount++;
+                    }
+                }
+            }
+        }
+        return new int[]{written, dlqCount};
+    }
+
+    private static void notifyKafkaAlert(String sourceType, String jobCode, String title, String content, long cooldownMs) {
+        AlertNotificationService svc = alertBridge;
+        if (svc == null) return;
+        if (cooldownMs > 0) {
+            long now = System.currentTimeMillis();
+            String throttleKey = sourceType + ":" + jobCode;
+            Long prev = LAST_ALERT_MS.get(throttleKey);
+            if (prev != null && (now - prev) < cooldownMs) {
+                return;
+            }
+            LAST_ALERT_MS.put(throttleKey, now);
+        }
+        try {
+            svc.notifyFailure(sourceType, jobCode, title, content);
+        } catch (Exception e) {
+            log.warn("Failed to push Kafka stream alert for {}: {}", jobCode, e.getMessage());
+        }
     }
 
     private static void bindInsertParams(PreparedStatement ps, KafkaRecordEnvelope env, List<Object> extracted,
@@ -1125,13 +1329,15 @@ public class KafkaJetStreamService {
         final List<FieldExtractionRule> rules;
         final boolean keepRawPayload;
         final boolean dlqEnabled;
+        final String writeMode;
+        final String primaryKeyCol;
         final HazelcastInstance hz;
         final List<KafkaRecordEnvelope> buffer = new ArrayList<>();
         boolean tableReady = false;
 
         DuckDbSinkCtx(String jobCode, String targetTable, String fallbackJdbcUrl, int batchSize,
                       List<FieldExtractionRule> rules, boolean keepRawPayload, boolean dlqEnabled,
-                      HazelcastInstance hz) {
+                      String writeMode, String primaryKeyCol, HazelcastInstance hz) {
             this.jobCode = jobCode;
             this.targetTable = targetTable;
             this.fallbackJdbcUrl = fallbackJdbcUrl;
@@ -1139,6 +1345,8 @@ public class KafkaJetStreamService {
             this.rules = rules;
             this.keepRawPayload = keepRawPayload;
             this.dlqEnabled = dlqEnabled;
+            this.writeMode = writeMode;
+            this.primaryKeyCol = primaryKeyCol;
             this.hz = hz;
         }
 
@@ -1147,6 +1355,7 @@ public class KafkaJetStreamService {
 
             List<ParsedRow> validRows = new ArrayList<>();
             int dlqCount = 0;
+            String firstDlqReason = null;
             for (KafkaRecordEnvelope env : buffer) {
                 try {
                     List<Object> extracted = extractAndValidateRow(env.payload, rules);
@@ -1157,44 +1366,32 @@ public class KafkaJetStreamService {
                         throw new IllegalStateException("Kafka 消息解析失败且未启用 DLQ: " + ex.getMessage(), ex);
                     }
                     persistDlqRecord(jobCode, env, ex.getMessage());
+                    if (firstDlqReason == null) firstDlqReason = ex.getMessage();
                     dlqCount++;
                 }
+            }
+
+            boolean isUpsert = "UPSERT".equalsIgnoreCase(writeMode) && primaryKeyCol != null && !primaryKeyCol.isBlank();
+            if (isUpsert && validRows.size() > 1) {
+                validRows = deduplicateByPk(validRows, rules, primaryKeyCol);
             }
 
             int written = 0;
             if (!validRows.isEmpty()) {
                 try (Connection conn = openDuckDbConn(fallbackJdbcUrl)) {
                     if (!tableReady) {
-                        ensureTargetTableSchema(conn, targetTable, rules, keepRawPayload);
+                        ensureTargetTableSchema(conn, targetTable, rules, keepRawPayload, writeMode, primaryKeyCol);
                         tableReady = true;
                     }
-                    String sql = buildInsertSql(targetTable, rules, keepRawPayload);
-                    Timestamp now = Timestamp.from(Instant.now());
-                    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                        for (ParsedRow pr : validRows) {
-                            bindInsertParams(ps, pr.env, pr.values, rules, keepRawPayload, now);
-                            ps.addBatch();
-                        }
-                        ps.executeBatch();
-                        written = validRows.size();
-                    } catch (Exception batchEx) {
-                        if (!dlqEnabled) {
-                            throw batchEx;
-                        }
-                        // 批次写入失败时退化为逐行隔离，确保单条脏数据不阻断整批
-                        for (ParsedRow pr : validRows) {
-                            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                                bindInsertParams(ps, pr.env, pr.values, rules, keepRawPayload, now);
-                                ps.executeUpdate();
-                                written++;
-                            } catch (Exception rowEx) {
-                                persistDlqRecord(jobCode, pr.env, "DuckDB 写入失败: " + rowEx.getMessage());
-                                dlqCount++;
-                            }
-                        }
-                    }
+                    int[] res = writeValidRows(conn, jobCode, targetTable, validRows, rules, keepRawPayload, dlqEnabled, writeMode, primaryKeyCol);
+                    written = res[0];
+                    dlqCount += res[1];
                 } catch (Exception e) {
                     buffer.clear();
+                    notifyKafkaAlert("KAFKA_STREAM", jobCode,
+                            "Kafka 实时流写入异常: " + jobCode,
+                            String.format("流任务 %s 写入 %s 失败：%s", jobCode, targetTable, e.getMessage()),
+                            30_000L);
                     throw new IllegalStateException("Hazelcast Jet DuckDB Sink 写入失败 (" + targetTable + "): " + e.getMessage(), e);
                 }
             }
@@ -1209,6 +1406,11 @@ public class KafkaJetStreamService {
                 int d = dlqCount;
                 IMap<String, Long> dlqMap = hz.getMap(STREAM_DLQ_MAP);
                 dlqMap.compute(jobCode, (k, v) -> (v == null ? 0L : v) + d);
+                notifyKafkaAlert("KAFKA_DLQ", jobCode,
+                        "Kafka 实时流死信拦截告警: " + jobCode,
+                        String.format("流任务 %s 写入 %s 时拦截 %d 条死信消息（首条原因：%s）",
+                                jobCode, targetTable, dlqCount, firstDlqReason == null ? "DuckDB 写入异常" : truncate(firstDlqReason, 160)),
+                        60_000L);
             }
         }
 

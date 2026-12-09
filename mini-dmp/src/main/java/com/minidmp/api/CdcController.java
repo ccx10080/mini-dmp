@@ -47,6 +47,11 @@ public class CdcController {
         return ok(cdcEngineService.pollOnce(code));
     }
 
+    @PostMapping("/streams/{code}/reset-snapshot")
+    public Map<String, Object> resetSnapshot(@PathVariable String code) {
+        return ok(cdcEngineService.resetSnapshot(code));
+    }
+
     @GetMapping("/streams/{code}/events")
     public Map<String, Object> listEvents(
             @PathVariable String code,

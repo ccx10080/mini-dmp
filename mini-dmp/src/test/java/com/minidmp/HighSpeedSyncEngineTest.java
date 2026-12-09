@@ -222,4 +222,202 @@ class HighSpeedSyncEngineTest {
                 "UPSERT", "user_id", "", "", 10, 1, strictOpts));
         assertTrue(ex.getMessage().contains("脏数据条数"));
     }
+
+    @Test
+    void testSchemaEvolutionDialectsAndAddIgnoreStrict() throws Exception {
+        HighSpeedSyncEngine engine = new HighSpeedSyncEngine(null, null);
+
+        // 1. 方言 DDL 校验
+        assertEquals("ALTER TABLE ods.t ADD COLUMN IF NOT EXISTS tag VARCHAR(512)",
+                engine.buildAddColumnSql("duckdb", "ods.t", "tag", "VARCHAR(512)"));
+        assertEquals("ALTER TABLE ods.t ADD COLUMN IF NOT EXISTS tag VARCHAR(512)",
+                engine.buildAddColumnSql("postgresql", "ods.t", "tag", "VARCHAR(512)"));
+        assertEquals("ALTER TABLE ods_t ADD COLUMN tag VARCHAR(512)",
+                engine.buildAddColumnSql("mysql", "ods_t", "tag", "VARCHAR(512)"));
+        assertEquals("ALTER TABLE ods_t ADD (tag VARCHAR(512))",
+                engine.buildAddColumnSql("oracle", "ods_t", "tag", "VARCHAR(512)"));
+
+        // 2. H2 真库：目标表只有 (id, name)，源表新增 (score, remark) 两列
+        String id = UUID.randomUUID().toString().replace("-", "");
+        String srcUrl = "jdbc:h2:mem:evo_src_" + id + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
+        String tgtUrl = "jdbc:h2:mem:evo_tgt_" + id + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
+
+        JdbcTemplate srcJdbc = new JdbcTemplate(new DriverManagerDataSource(srcUrl, "sa", ""));
+        JdbcTemplate tgtJdbc = new JdbcTemplate(new DriverManagerDataSource(tgtUrl, "sa", ""));
+
+        srcJdbc.execute("CREATE TABLE src_users (id BIGINT, name VARCHAR(64), score DOUBLE, remark VARCHAR(128))");
+        srcJdbc.update("INSERT INTO src_users VALUES (1, 'Alice', 95.5, 'VIP'), (2, 'Bob', 88.0, 'NEW')");
+
+        tgtJdbc.execute("CREATE SCHEMA IF NOT EXISTS ods");
+        tgtJdbc.execute("CREATE TABLE ods.tgt_users (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+        tgtJdbc.update("INSERT INTO ods.tgt_users VALUES (1, 'OldAlice')");
+
+        // 2a. STRICT 模式：检测到新列立即抛 NonRetryableSyncException
+        HighSpeedSyncEngine.SyncOptions strictOpts = new HighSpeedSyncEngine.SyncOptions(
+                "src_h2", 0, 0, 0, 0, 0.0, false, "AUTO", "STRICT", 2, 10L);
+        HighSpeedSyncEngine.NonRetryableSyncException strictEx = assertThrows(
+                HighSpeedSyncEngine.NonRetryableSyncException.class,
+                () -> engine.execute("h2", h2Cfg(srcUrl), "SELECT id, name, score, remark FROM src_users",
+                        "h2", h2Cfg(tgtUrl), "ods.tgt_users",
+                        "UPSERT", "id", "", "", 100, 1, strictOpts));
+        assertTrue(strictEx.getMessage().contains("score"));
+        assertTrue(strictEx.getMessage().contains("remark"));
+
+        // 2b. IGNORE 模式：忽略新列，仅同步已有列 (id, name)
+        HighSpeedSyncEngine.SyncOptions ignoreOpts = new HighSpeedSyncEngine.SyncOptions(
+                "src_h2", 0, 0, 0, 0, 0.0, false, "AUTO", "IGNORE", 0, 10L);
+        HighSpeedSyncEngine.SyncExecutionResult ignoreRes = engine.execute(
+                "h2", h2Cfg(srcUrl), "SELECT id, name, score, remark FROM src_users",
+                "h2", h2Cfg(tgtUrl), "ods.tgt_users",
+                "UPSERT", "id", "", "", 100, 1, ignoreOpts);
+        assertEquals(2L, ignoreRes.writtenRows());
+        assertTrue(ignoreRes.evolvedColumns().isEmpty());
+        assertEquals("Alice", tgtJdbc.queryForObject("SELECT name FROM ods.tgt_users WHERE id = 1", String.class));
+        assertEquals(2, tgtJdbc.queryForObject("SELECT COUNT(*) FROM ods.tgt_users", Integer.class));
+
+        // 2c. ADD_COLUMN 模式：自动对目标表执行 ALTER TABLE 加列并写入全部 4 列
+        HighSpeedSyncEngine.SyncOptions addOpts = new HighSpeedSyncEngine.SyncOptions(
+                "src_h2", 0, 0, 0, 0, 0.0, false, "AUTO", "ADD_COLUMN", 0, 10L);
+        HighSpeedSyncEngine.SyncExecutionResult addRes = engine.execute(
+                "h2", h2Cfg(srcUrl), "SELECT id, name, score, remark FROM src_users",
+                "h2", h2Cfg(tgtUrl), "ods.tgt_users",
+                "UPSERT", "id", "", "", 100, 1, addOpts);
+        assertEquals(2L, addRes.writtenRows());
+        assertEquals(List.of("score", "remark"), addRes.evolvedColumns());
+        assertEquals("VIP", tgtJdbc.queryForObject("SELECT remark FROM ods.tgt_users WHERE id = 1", String.class));
+        assertEquals(88.0, tgtJdbc.queryForObject("SELECT score FROM ods.tgt_users WHERE id = 2", Double.class));
+    }
+
+    @Test
+    void testExponentialBackoffRetrySucceedsAfterTransientFailures() throws Exception {
+        String id = UUID.randomUUID().toString().replace("-", "");
+        String srcUrl = "jdbc:h2:mem:retry_src_" + id + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
+        String tgtUrl = "jdbc:h2:mem:retry_tgt_" + id + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
+
+        JdbcTemplate srcJdbc = new JdbcTemplate(new DriverManagerDataSource(srcUrl, "sa", ""));
+        JdbcTemplate tgtJdbc = new JdbcTemplate(new DriverManagerDataSource(tgtUrl, "sa", ""));
+        srcJdbc.execute("CREATE TABLE events (id BIGINT, payload VARCHAR(64))");
+        srcJdbc.update("INSERT INTO events VALUES (1, 'A'), (2, 'B'), (3, 'C')");
+
+        java.util.concurrent.atomic.AtomicInteger targetConnCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.List<Long> recordedSleeps = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        HighSpeedSyncEngine flakyEngine = new HighSpeedSyncEngine(null, null) {
+            @Override
+            protected Connection openTargetConnection(String engine, DatasourceConfig cfg) throws java.sql.SQLException {
+                int call = targetConnCalls.incrementAndGet();
+                // 第 1 次是 prepareAndEvolveTargetTable；第 2、3 次模拟写入阶段瞬态网络超时，第 4 次恢复正常
+                if (call == 2 || call == 3) {
+                    throw new java.sql.SQLException("Transient connection reset by peer");
+                }
+                return super.openTargetConnection(engine, cfg);
+            }
+
+            @Override
+            protected void sleepBackoff(long millis) {
+                recordedSleeps.add(millis);
+            }
+        };
+
+        HighSpeedSyncEngine.SyncOptions opts = new HighSpeedSyncEngine.SyncOptions(
+                "src_h2", 0, 0, 0, 0, 0.0, false, "AUTO", "ADD_COLUMN", 3, 100L);
+        HighSpeedSyncEngine.SyncExecutionResult res = flakyEngine.execute(
+                "h2", h2Cfg(srcUrl), "SELECT id, payload FROM events",
+                "h2", h2Cfg(tgtUrl), "ods.events_copy",
+                "UPSERT", "id", "", "", 100, 1, opts);
+
+        assertEquals(3L, res.writtenRows());
+        assertEquals(2, res.retryCount());
+        assertEquals(List.of(100L, 200L), recordedSleeps);
+        assertEquals(3, tgtJdbc.queryForObject("SELECT COUNT(*) FROM ods.events_copy", Integer.class));
+    }
+
+    @Test
+    void testShardLevelCheckpointAndResumeSkipsCompletedShards() throws Exception {
+        String id = UUID.randomUUID().toString().replace("-", "");
+        String srcUrl = "jdbc:h2:mem:ckpt_src_" + id + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
+        String tgtUrl = "jdbc:h2:mem:ckpt_tgt_" + id + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
+
+        JdbcTemplate srcJdbc = new JdbcTemplate(new DriverManagerDataSource(srcUrl, "sa", ""));
+        JdbcTemplate tgtJdbc = new JdbcTemplate(new DriverManagerDataSource(tgtUrl, "sa", ""));
+        srcJdbc.execute("CREATE TABLE big_orders (id BIGINT, city VARCHAR(32))");
+        for (int i = 1; i <= 12; i++) {
+            srcJdbc.update("INSERT INTO big_orders VALUES (?, ?)", i, "City_" + i);
+        }
+
+        Map<Integer, HighSpeedSyncEngine.ShardProgress> checkpoints = new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.concurrent.atomic.AtomicBoolean failMiddleShard = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        HighSpeedSyncEngine partialFailEngine = new HighSpeedSyncEngine(null, null) {
+            @Override
+            protected Connection openSourceConnection(String engine, DatasourceConfig cfg) throws java.sql.SQLException {
+                Connection raw = super.openSourceConnection(engine, cfg);
+                if (!failMiddleShard.get()) return raw;
+                return (Connection) java.lang.reflect.Proxy.newProxyInstance(
+                        Connection.class.getClassLoader(),
+                        new Class[]{Connection.class},
+                        (proxy, method, args) -> {
+                            if ("createStatement".equals(method.getName())) {
+                                Statement realStmt = (Statement) method.invoke(raw, args);
+                                return java.lang.reflect.Proxy.newProxyInstance(
+                                        Statement.class.getClassLoader(),
+                                        new Class[]{Statement.class},
+                                        (sp, sm, sa) -> {
+                                            if ("executeQuery".equals(sm.getName()) && sa != null && sa.length == 1) {
+                                                String sql = String.valueOf(sa[0]);
+                                                if (sql.contains("id >= 5 AND id <= 8")) {
+                                                    throw new java.sql.SQLException("Simulated shard-1 outage");
+                                                }
+                                            }
+                                            return sm.invoke(realStmt, sa);
+                                        });
+                            }
+                            return method.invoke(raw, args);
+                        });
+            }
+        };
+
+        HighSpeedSyncEngine.SyncOptions firstRunOpts = new HighSpeedSyncEngine.SyncOptions(
+                "src_h2", 0, 0, 0, 0, 0.0, false, "AUTO",
+                "ADD_COLUMN", 0, 10L, false, List.of(), java.util.Set.of(),
+                p -> checkpoints.put(p.shardIndex(), p));
+
+        assertThrows(Exception.class, () -> partialFailEngine.execute(
+                "h2", h2Cfg(srcUrl), "SELECT id, city FROM big_orders",
+                "h2", h2Cfg(tgtUrl), "ods.big_orders_copy",
+                "UPSERT", "id", "", "id", 100, 3, firstRunOpts));
+
+        assertEquals(3, checkpoints.size());
+        assertEquals("COMPLETED", checkpoints.get(0).status());
+        assertEquals("FAILED", checkpoints.get(1).status());
+        assertEquals("COMPLETED", checkpoints.get(2).status());
+        assertEquals(8, tgtJdbc.queryForObject("SELECT COUNT(*) FROM ods.big_orders_copy", Integer.class));
+
+        failMiddleShard.set(false);
+        List<HighSpeedSyncEngine.ShardSpec> presetShards = checkpoints.values().stream()
+                .sorted(java.util.Comparator.comparingInt(HighSpeedSyncEngine.ShardProgress::shardIndex))
+                .map(p -> new HighSpeedSyncEngine.ShardSpec(p.shardIndex(), p.shardTotal(), p.rangeLow(), p.rangeHigh(), p.shardSql()))
+                .toList();
+        java.util.Set<Integer> completedIdx = checkpoints.values().stream()
+                .filter(p -> "COMPLETED".equals(p.status()))
+                .map(HighSpeedSyncEngine.ShardProgress::shardIndex)
+                .collect(java.util.stream.Collectors.toSet());
+
+        HighSpeedSyncEngine.SyncOptions resumeOpts = new HighSpeedSyncEngine.SyncOptions(
+                "src_h2", 0, 0, 0, 0, 0.0, false, "AUTO",
+                "ADD_COLUMN", 1, 10L, true, presetShards, completedIdx,
+                p -> checkpoints.put(p.shardIndex(), p));
+
+        HighSpeedSyncEngine.SyncExecutionResult resumeRes = partialFailEngine.execute(
+                "h2", h2Cfg(srcUrl), "SELECT id, city FROM big_orders",
+                "h2", h2Cfg(tgtUrl), "ods.big_orders_copy",
+                "UPSERT", "id", "", "id", 100, 3, resumeOpts);
+
+        assertEquals(2, resumeRes.skippedShards());
+        assertEquals(3, resumeRes.totalShards());
+        assertEquals(3, resumeRes.completedShards());
+        assertEquals(4L, resumeRes.writtenRows());
+        assertEquals("COMPLETED", checkpoints.get(1).status());
+        assertEquals(12, tgtJdbc.queryForObject("SELECT COUNT(*) FROM ods.big_orders_copy", Integer.class));
+    }
 }

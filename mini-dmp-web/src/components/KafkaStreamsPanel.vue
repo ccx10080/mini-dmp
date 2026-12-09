@@ -74,6 +74,9 @@
               </div>
               <div style="font-size: 11px; color: var(--dmp-text-secondary); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 2px">
                 <span>CG: {{ record.consumer_group }} · Batch: {{ record.batch_size }}</span>
+                <a-tag v-if="record.write_mode === 'UPSERT'" size="small" color="purple" bordered>
+                  UPSERT ({{ record.primary_key_col }})
+                </a-tag>
                 <a-tag v-if="(record.fieldMappings || []).length > 0" size="small" color="arcoblue" bordered>
                   拆列 {{ record.fieldMappings.length }} 字段
                 </a-tag>
@@ -278,6 +281,27 @@
           </template>
         </a-table>
 
+        <a-row :gutter="12">
+          <a-col :span="12">
+            <a-form-item label="落仓写入模式">
+              <a-radio-group v-model="form.writeMode" type="button" size="small">
+                <a-radio value="APPEND">追加写入（APPEND）</a-radio>
+                <a-radio value="UPSERT">主键幂等合并（UPSERT）</a-radio>
+              </a-radio-group>
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
+            <a-form-item v-if="form.writeMode === 'UPSERT'" label="幂等主键列（Primary Key）" required>
+              <a-select v-model="form.primaryKeyCol" allow-create allow-search placeholder="选择拆列目标字段或 kafka_key">
+                <a-option value="kafka_key">kafka_key</a-option>
+                <a-option v-for="m in form.fieldMappings.filter((x) => x.targetCol.trim())" :key="m.targetCol" :value="m.targetCol">
+                  {{ m.targetCol }} ({{ m.dataType }})
+                </a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+        </a-row>
+
         <a-row :gutter="16">
           <a-col :span="12">
             <a-form-item label="保留原始 payload_json 列">
@@ -459,6 +483,8 @@ const form = reactive({
   fieldMappings: [] as FieldRule[],
   keepRawPayload: true,
   dlqEnabled: true,
+  writeMode: 'APPEND',
+  primaryKeyCol: '',
 });
 
 const kafkaDatasources = computed(() =>
@@ -525,6 +551,8 @@ function openDrawer(record: any | null) {
     form.batchSize = Number(record.batch_size || 100);
     form.keepRawPayload = record.keep_raw_payload === undefined ? true : Boolean(record.keep_raw_payload);
     form.dlqEnabled = record.dlq_enabled === undefined ? true : Boolean(record.dlq_enabled);
+    form.writeMode = record.write_mode || 'APPEND';
+    form.primaryKeyCol = record.primary_key_col || '';
     form.fieldMappings = (record.fieldMappings || []).map((m: any) => ({
       jsonPath: m.jsonPath || '',
       targetCol: m.targetCol || '',
@@ -545,6 +573,8 @@ function openDrawer(record: any | null) {
       batchSize: 100,
       keepRawPayload: true,
       dlqEnabled: true,
+      writeMode: 'APPEND',
+      primaryKeyCol: '',
       fieldMappings: [],
     });
   }

@@ -4,17 +4,23 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.model.DatasourceConfig;
+import com.minidmp.governance.DqcRuleEngine;
 import com.minidmp.governance.LineageParserService;
 import com.minidmp.metadata.MetadataCollectorService;
+import com.minidmp.scheduler.AlertNotificationService;
 import com.minidmp.scheduler.JobScheduleRequest;
 import com.minidmp.scheduler.JobSchedulerService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -43,6 +49,8 @@ public class DataIntegrationService {
     private final LineageParserService lineageParserService;
     private final MetadataCollectorService metadataCollectorService;
     private final JobSchedulerService jobSchedulerService;
+    private final DqcRuleEngine dqcRuleEngine;
+    private final AlertNotificationService alertNotificationService;
 
     public DataIntegrationService(JdbcTemplate metaJdbc,
                                   ObjectMapper objectMapper,
@@ -51,6 +59,20 @@ public class DataIntegrationService {
                                   LineageParserService lineageParserService,
                                   MetadataCollectorService metadataCollectorService,
                                   JobSchedulerService jobSchedulerService) {
+        this(metaJdbc, objectMapper, datasourceService, highSpeedSyncEngine,
+                lineageParserService, metadataCollectorService, jobSchedulerService, null, null);
+    }
+
+    @Autowired
+    public DataIntegrationService(JdbcTemplate metaJdbc,
+                                  ObjectMapper objectMapper,
+                                  DatasourceService datasourceService,
+                                  HighSpeedSyncEngine highSpeedSyncEngine,
+                                  LineageParserService lineageParserService,
+                                  MetadataCollectorService metadataCollectorService,
+                                  JobSchedulerService jobSchedulerService,
+                                  DqcRuleEngine dqcRuleEngine,
+                                  AlertNotificationService alertNotificationService) {
         this.metaJdbc = metaJdbc;
         this.objectMapper = objectMapper;
         this.datasourceService = datasourceService;
@@ -58,6 +80,8 @@ public class DataIntegrationService {
         this.lineageParserService = lineageParserService;
         this.metadataCollectorService = metadataCollectorService;
         this.jobSchedulerService = jobSchedulerService;
+        this.dqcRuleEngine = dqcRuleEngine;
+        this.alertNotificationService = alertNotificationService;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -74,9 +98,16 @@ public class DataIntegrationService {
             metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS max_dirty_ratio DOUBLE NOT NULL DEFAULT 0.0");
             metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS atomic_swap BOOLEAN NOT NULL DEFAULT TRUE");
             metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS upsert_strategy VARCHAR(24) NOT NULL DEFAULT 'AUTO'");
+            metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS schema_evolution VARCHAR(24) NOT NULL DEFAULT 'ADD_COLUMN'");
+            metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS watermark_lookback_sec BIGINT NOT NULL DEFAULT 0");
+            metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS max_retries INT NOT NULL DEFAULT 2");
+            metaJdbc.execute("ALTER TABLE dmp_sync_task ADD COLUMN IF NOT EXISTS retry_backoff_ms BIGINT NOT NULL DEFAULT 500");
             metaJdbc.execute("ALTER TABLE dmp_sync_execution_log ADD COLUMN IF NOT EXISTS run_id VARCHAR(64)");
             metaJdbc.execute("ALTER TABLE dmp_sync_execution_log ADD COLUMN IF NOT EXISTS dirty_rows BIGINT NOT NULL DEFAULT 0");
             metaJdbc.execute("ALTER TABLE dmp_sync_execution_log ADD COLUMN IF NOT EXISTS write_strategy VARCHAR(64)");
+            metaJdbc.execute("ALTER TABLE dmp_sync_execution_log ADD COLUMN IF NOT EXISTS evolved_columns TEXT");
+            metaJdbc.execute("ALTER TABLE dmp_sync_execution_log ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0");
+            metaJdbc.execute("ALTER TABLE dmp_sync_execution_log ADD COLUMN IF NOT EXISTS resumed_from_run_id VARCHAR(64)");
             metaJdbc.execute("""
                     CREATE TABLE IF NOT EXISTS dmp_sync_dirty_record (
                         id              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -88,6 +119,26 @@ public class DataIntegrationService {
                         error_reason    VARCHAR(512),
                         row_json        TEXT,
                         created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """);
+            metaJdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS dmp_sync_shard_checkpoint (
+                        id              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        run_id          VARCHAR(64) NOT NULL,
+                        task_code       VARCHAR(64) NOT NULL,
+                        shard_index     INT NOT NULL,
+                        shard_total     INT NOT NULL DEFAULT 1,
+                        range_low       BIGINT,
+                        range_high      BIGINT,
+                        shard_sql       TEXT NOT NULL,
+                        status          VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+                        read_rows       BIGINT NOT NULL DEFAULT 0,
+                        written_rows    BIGINT NOT NULL DEFAULT 0,
+                        dirty_rows      BIGINT NOT NULL DEFAULT 0,
+                        retry_count     INT NOT NULL DEFAULT 0,
+                        error_message   VARCHAR(512),
+                        updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT uk_sync_shard_ckpt UNIQUE (run_id, shard_index)
                     )
                     """);
         } catch (Exception e) {
@@ -162,6 +213,11 @@ public class DataIntegrationService {
         boolean atomicSwap = req.getAtomicSwap() == null || Boolean.TRUE.equals(req.getAtomicSwap());
         String upsertStrategy = (req.getUpsertStrategy() == null || req.getUpsertStrategy().isBlank())
                 ? "AUTO" : req.getUpsertStrategy().trim().toUpperCase();
+        String schemaEvolution = (req.getSchemaEvolution() == null || req.getSchemaEvolution().isBlank())
+                ? "ADD_COLUMN" : req.getSchemaEvolution().trim().toUpperCase();
+        long watermarkLookbackSec = req.getWatermarkLookbackSec() == null ? 0L : Math.max(0L, req.getWatermarkLookbackSec());
+        int maxRetries = req.getMaxRetries() == null ? 2 : Math.max(0, Math.min(req.getMaxRetries(), 5));
+        long retryBackoffMs = req.getRetryBackoffMs() == null ? 500L : Math.max(0L, Math.min(req.getRetryBackoffMs(), 30000L));
 
         List<Long> existing = metaJdbc.queryForList(
                 "SELECT id FROM dmp_sync_task WHERE task_code = ?", Long.class, req.getTaskCode());
@@ -169,32 +225,35 @@ public class DataIntegrationService {
             metaJdbc.update(
                     "UPDATE dmp_sync_task SET task_name=?, batch_group=?, direction=?, source_ds_code=?, source_table=?, where_clause=?, " +
                     "target_ds_code=?, target_table=?, field_mappings=?, sync_mode=?, engine_mode=?, incremental_col=?, " +
-                    "primary_key_col=?, last_watermark=?, batch_size=?, split_pk=?, parallelism=?, " +
+                    "primary_key_col=?, last_watermark=?, watermark_lookback_sec=?, batch_size=?, split_pk=?, parallelism=?, " +
                     "max_rows_per_sec=?, max_bytes_per_sec=?, max_source_concurrency=?, " +
-                    "max_dirty_records=?, max_dirty_ratio=?, atomic_swap=?, upsert_strategy=?, cron_expression=?, " +
+                    "max_dirty_records=?, max_dirty_ratio=?, atomic_swap=?, upsert_strategy=?, " +
+                    "schema_evolution=?, max_retries=?, retry_backoff_ms=?, cron_expression=?, " +
                     "auto_lineage=?, auto_metadata=?, auto_dqc=?, updated_at=CURRENT_TIMESTAMP WHERE task_code=?",
                     req.getTaskName(), batchGroup, req.getDirection().toUpperCase(), req.getSourceDsCode(), req.getSourceTable(),
                     req.getWhereClause(), req.getTargetDsCode(), req.getTargetTable(), mappingsJson,
                     req.getSyncMode().toUpperCase(), req.getEngineMode().toUpperCase(), req.getIncrementalCol(),
-                    req.getPrimaryKeyCol(), req.getLastWatermark(), batch, req.getSplitPk(), parallel,
+                    req.getPrimaryKeyCol(), req.getLastWatermark(), watermarkLookbackSec, batch, req.getSplitPk(), parallel,
                     maxRowsPerSec, maxBytesPerSec, maxSrcConc,
-                    maxDirtyRecords, maxDirtyRatio, atomicSwap, upsertStrategy, req.getCronExpression(),
+                    maxDirtyRecords, maxDirtyRatio, atomicSwap, upsertStrategy,
+                    schemaEvolution, maxRetries, retryBackoffMs, req.getCronExpression(),
                     Boolean.TRUE.equals(req.getAutoLineage()), Boolean.TRUE.equals(req.getAutoMetadata()),
                     Boolean.TRUE.equals(req.getAutoDqc()), req.getTaskCode());
         } else {
             metaJdbc.update(
                     "INSERT INTO dmp_sync_task (task_code, task_name, batch_group, direction, source_ds_code, source_table, where_clause, " +
                     "target_ds_code, target_table, field_mappings, sync_mode, engine_mode, incremental_col, primary_key_col, " +
-                    "last_watermark, batch_size, split_pk, parallelism, max_rows_per_sec, max_bytes_per_sec, max_source_concurrency, " +
-                    "max_dirty_records, max_dirty_ratio, atomic_swap, upsert_strategy, cron_expression, auto_lineage, auto_metadata, auto_dqc) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "last_watermark, watermark_lookback_sec, batch_size, split_pk, parallelism, max_rows_per_sec, max_bytes_per_sec, max_source_concurrency, " +
+                    "max_dirty_records, max_dirty_ratio, atomic_swap, upsert_strategy, schema_evolution, max_retries, retry_backoff_ms, " +
+                    "cron_expression, auto_lineage, auto_metadata, auto_dqc) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     req.getTaskCode(), req.getTaskName(), batchGroup, req.getDirection().toUpperCase(), req.getSourceDsCode(),
                     req.getSourceTable(), req.getWhereClause(), req.getTargetDsCode(), req.getTargetTable(), mappingsJson,
                     req.getSyncMode().toUpperCase(), req.getEngineMode().toUpperCase(), req.getIncrementalCol(),
-                    req.getPrimaryKeyCol(), req.getLastWatermark(), batch, req.getSplitPk(), parallel,
+                    req.getPrimaryKeyCol(), req.getLastWatermark(), watermarkLookbackSec, batch, req.getSplitPk(), parallel,
                     maxRowsPerSec, maxBytesPerSec, maxSrcConc,
-                    maxDirtyRecords, maxDirtyRatio, atomicSwap, upsertStrategy, req.getCronExpression(),
-                    Boolean.TRUE.equals(req.getAutoLineage()), Boolean.TRUE.equals(req.getAutoMetadata()),
+                    maxDirtyRecords, maxDirtyRatio, atomicSwap, upsertStrategy, schemaEvolution, maxRetries, retryBackoffMs,
+                    req.getCronExpression(), Boolean.TRUE.equals(req.getAutoLineage()), Boolean.TRUE.equals(req.getAutoMetadata()),
                     Boolean.TRUE.equals(req.getAutoDqc()));
         }
 
@@ -397,6 +456,7 @@ public class DataIntegrationService {
             taskReq.setPrimaryKeyCol(pkCol.isBlank() ? null : pkCol);
             taskReq.setIncrementalCol(incCol.isBlank() ? null : incCol);
             taskReq.setSplitPk(spec.getSplitPk());
+            taskReq.setWatermarkLookbackSec(req.getWatermarkLookbackSec());
             taskReq.setBatchSize(req.getBatchSize());
             taskReq.setParallelism(req.getParallelism());
             taskReq.setMaxRowsPerSec(req.getMaxRowsPerSec());
@@ -406,6 +466,9 @@ public class DataIntegrationService {
             taskReq.setMaxDirtyRatio(req.getMaxDirtyRatio());
             taskReq.setAtomicSwap(req.getAtomicSwap());
             taskReq.setUpsertStrategy(req.getUpsertStrategy());
+            taskReq.setSchemaEvolution(req.getSchemaEvolution());
+            taskReq.setMaxRetries(req.getMaxRetries());
+            taskReq.setRetryBackoffMs(req.getRetryBackoffMs());
             taskReq.setCronExpression(req.getCronExpression());
             taskReq.setAutoLineage(req.getAutoLineage());
             taskReq.setAutoMetadata(req.getAutoMetadata());
@@ -620,6 +683,28 @@ public class DataIntegrationService {
     }
 
     public Map<String, Object> executeTask(String taskCode, String triggerType) {
+        return executeTaskInternal(taskCode, triggerType, null);
+    }
+
+    /**
+     * 分片级断点续传：跳过上次失败批次中已 COMPLETED 的分片，仅重跑 PENDING/FAILED 分片。
+     */
+    public Map<String, Object> resumeTask(String taskCode, String runId) {
+        String targetRunId = (runId != null && !runId.isBlank()) ? runId.trim() : findLatestFailedRunId(taskCode);
+        if (targetRunId == null || targetRunId.isBlank()) {
+            throw new IllegalArgumentException("未找到任务 [" + taskCode + "] 可续传的失败执行批次");
+        }
+        return executeTaskInternal(taskCode, "RESUME", targetRunId);
+    }
+
+    private String findLatestFailedRunId(String taskCode) {
+        List<String> rows = metaJdbc.queryForList(
+                "SELECT run_id FROM dmp_sync_execution_log WHERE task_code = ? AND status = 'FAILED' AND run_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                String.class, taskCode);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private Map<String, Object> executeTaskInternal(String taskCode, String triggerType, String resumeFromRunId) {
         long start = System.currentTimeMillis();
         Map<String, Object> task = metaJdbc.queryForMap("SELECT * FROM dmp_sync_task WHERE task_code = ?", taskCode);
 
@@ -634,6 +719,7 @@ public class DataIntegrationService {
         String pkCol = task.get("primary_key_col") == null ? "" : String.valueOf(task.get("primary_key_col")).trim();
         String splitPk = task.get("split_pk") == null ? "" : String.valueOf(task.get("split_pk")).trim();
         String prevWatermark = task.get("last_watermark") == null ? "" : String.valueOf(task.get("last_watermark")).trim();
+        long watermarkLookbackSec = task.get("watermark_lookback_sec") instanceof Number n ? n.longValue() : 0L;
         int batchSize = task.get("batch_size") instanceof Number n ? n.intValue() : 2000;
         int parallelism = task.get("parallelism") instanceof Number n ? n.intValue() : 4;
         long maxRowsPerSec = task.get("max_rows_per_sec") instanceof Number n ? n.longValue() : 0L;
@@ -643,15 +729,52 @@ public class DataIntegrationService {
         double maxDirtyRatio = task.get("max_dirty_ratio") instanceof Number n ? n.doubleValue() : 0.0;
         boolean atomicSwap = task.get("atomic_swap") == null || Boolean.TRUE.equals(task.get("atomic_swap"));
         String upsertStrategy = task.get("upsert_strategy") == null ? "AUTO" : String.valueOf(task.get("upsert_strategy"));
+        String schemaEvolution = task.get("schema_evolution") == null ? "ADD_COLUMN" : String.valueOf(task.get("schema_evolution"));
+        int maxRetries = task.get("max_retries") instanceof Number n ? n.intValue() : 2;
+        long retryBackoffMs = task.get("retry_backoff_ms") instanceof Number n ? n.longValue() : 500L;
         List<Map<String, Object>> mappings = parseMappings(String.valueOf(task.get("field_mappings")));
 
-        String selectSql = buildSelectSql(srcTable, mappings, whereClause, syncMode, incCol, prevWatermark);
+        String effectiveWatermark = computeEffectiveWatermark(prevWatermark, watermarkLookbackSec);
+        String selectSql = buildSelectSql(srcTable, mappings, whereClause, syncMode, incCol, prevWatermark, watermarkLookbackSec);
         String srcEngine = datasourceService.loadEngineType(srcDs);
         DatasourceConfig srcCfg = datasourceService.loadDecryptedConfig(srcDs);
         String tgtEngine = datasourceService.loadEngineType(tgtDs);
         DatasourceConfig tgtCfg = datasourceService.loadDecryptedConfig(tgtDs);
 
         String runId = "run_" + taskCode + "_" + start;
+        boolean resumeMode = resumeFromRunId != null && !resumeFromRunId.isBlank();
+        List<HighSpeedSyncEngine.ShardSpec> presetShards = List.of();
+        Set<Integer> completedShardIndexes = new HashSet<>();
+
+        if (resumeMode) {
+            List<Map<String, Object>> prevShards = metaJdbc.queryForList(
+                    "SELECT * FROM dmp_sync_shard_checkpoint WHERE run_id = ? ORDER BY shard_index ASC",
+                    resumeFromRunId);
+            if (prevShards.isEmpty()) {
+                throw new IllegalArgumentException("批次 [" + resumeFromRunId + "] 没有分片断点记录，无法续传");
+            }
+            List<HighSpeedSyncEngine.ShardSpec> loaded = new ArrayList<>();
+            for (Map<String, Object> row : prevShards) {
+                int idx = row.get("shard_index") instanceof Number n ? n.intValue() : 0;
+                int total = row.get("shard_total") instanceof Number n ? n.intValue() : prevShards.size();
+                Long low = row.get("range_low") instanceof Number n ? n.longValue() : null;
+                Long high = row.get("range_high") instanceof Number n ? n.longValue() : null;
+                String shardSql = String.valueOf(row.get("shard_sql"));
+                String st = String.valueOf(row.get("status"));
+                loaded.add(new HighSpeedSyncEngine.ShardSpec(idx, total, low, high, shardSql));
+                if ("COMPLETED".equalsIgnoreCase(st)) {
+                    completedShardIndexes.add(idx);
+                    long rRows = row.get("read_rows") instanceof Number n ? n.longValue() : 0L;
+                    long wRows = row.get("written_rows") instanceof Number n ? n.longValue() : 0L;
+                    long dRows = row.get("dirty_rows") instanceof Number n ? n.longValue() : 0L;
+                    int rCnt = row.get("retry_count") instanceof Number n ? n.intValue() : 0;
+                    upsertShardCheckpoint(runId, taskCode, new HighSpeedSyncEngine.ShardProgress(
+                            idx, total, low, high, shardSql, "COMPLETED", rRows, wRows, dRows, rCnt, null));
+                }
+            }
+            presetShards = loaded;
+        }
+
         String status = "SUCCESS";
         String message;
         long readRows = 0;
@@ -662,11 +785,21 @@ public class DataIntegrationService {
         boolean atomicSwapped = false;
         String writeStrategy = "";
         String newWatermark = prevWatermark;
+        List<String> evolvedColumns = List.of();
+        int retryCount = 0;
+        int totalShards = 0;
+        int completedShards = 0;
+        int skippedShards = 0;
+        Map<String, Object> dqcSummary = null;
+
+        HighSpeedSyncEngine.ShardCheckpointListener ckptListener = progress -> upsertShardCheckpoint(runId, taskCode, progress);
 
         try {
             HighSpeedSyncEngine.SyncOptions opts = new HighSpeedSyncEngine.SyncOptions(
                     srcDs, maxRowsPerSec, maxBytesPerSec, maxSrcConc,
-                    maxDirtyRecords, maxDirtyRatio, atomicSwap, upsertStrategy);
+                    maxDirtyRecords, maxDirtyRatio, atomicSwap, upsertStrategy,
+                    schemaEvolution, maxRetries, retryBackoffMs,
+                    resumeMode, presetShards, completedShardIndexes, ckptListener);
             HighSpeedSyncEngine.SyncExecutionResult exec = highSpeedSyncEngine.execute(
                     srcEngine, srcCfg, selectSql, tgtEngine, tgtCfg, tgtTable,
                     syncMode, pkCol, incCol, splitPk, batchSize, parallelism, opts);
@@ -677,6 +810,11 @@ public class DataIntegrationService {
             usedAppender = exec.usedDuckDbAppender();
             atomicSwapped = exec.atomicSwapped();
             writeStrategy = exec.writeStrategy();
+            evolvedColumns = exec.evolvedColumns() == null ? List.of() : exec.evolvedColumns();
+            retryCount = exec.retryCount();
+            totalShards = exec.totalShards();
+            completedShards = exec.completedShards();
+            skippedShards = exec.skippedShards();
 
             if (exec.dirtyRecords() != null && !exec.dirtyRecords().isEmpty()) {
                 for (HighSpeedSyncEngine.DirtyRecord dr : exec.dirtyRecords()) {
@@ -698,21 +836,49 @@ public class DataIntegrationService {
             if (Boolean.TRUE.equals(task.get("auto_metadata"))) {
                 metadataCollectorService.scanDatasource(tgtDs);
             }
-            message = String.format("高速同步完成（%s，并发=%d，吞吐 %d 行/秒%s）",
-                    writeStrategy, exec.effectiveParallelism(), rowsPerSec,
-                    dirtyRows > 0 ? "，隔离脏数据 " + dirtyRows + " 行" : "");
+            if (Boolean.TRUE.equals(task.get("auto_dqc")) && dqcRuleEngine != null) {
+                dqcSummary = runAutoDqcForTarget(tgtDs, tgtTable, taskCode);
+            }
+            if (dirtyRows > 0) {
+                notifySyncAlert("SYNC_DIRTY", taskCode,
+                        "数据同步脏数据隔离告警: " + taskCode,
+                        String.format("任务 %s (%s -> %s, runId=%s) 隔离脏数据 %d 行，正常写入 %d 行", taskCode, srcTable, tgtTable, runId, dirtyRows, writtenRows));
+            }
+
+            StringBuilder msgSb = new StringBuilder();
+            msgSb.append(resumeMode ? "断点续传完成" : "高速同步完成")
+                 .append("（").append(writeStrategy)
+                 .append("，分片 ").append(completedShards).append("/").append(totalShards);
+            if (skippedShards > 0) msgSb.append("，跳过已完成 ").append(skippedShards).append(" 片");
+            msgSb.append("，吞吐 ").append(rowsPerSec).append(" 行/秒");
+            if (watermarkLookbackSec > 0 && !prevWatermark.isBlank()) {
+                msgSb.append("，水位回溯 ").append(watermarkLookbackSec).append("s");
+            }
+            if (dirtyRows > 0) msgSb.append("，隔离脏数据 ").append(dirtyRows).append(" 行");
+            if (!evolvedColumns.isEmpty()) msgSb.append("，自动加列 ").append(String.join(",", evolvedColumns));
+            if (retryCount > 0) msgSb.append("，退避重试 ").append(retryCount).append(" 次");
+            if (dqcSummary != null && dqcSummary.get("totalRules") instanceof Number totalR && totalR.intValue() > 0) {
+                msgSb.append("，DQC 通过 ").append(dqcSummary.get("passedCount")).append("/").append(totalR);
+            }
+            msgSb.append("）");
+            message = msgSb.toString();
         } catch (Exception e) {
             status = "FAILED";
             message = e.getMessage();
             log.error("Integration task [{}] failed: {}", taskCode, e.getMessage());
+            String alertSource = message != null && message.contains("DQC") ? "SYNC_DQC" : "SYNC_TASK";
+            notifySyncAlert(alertSource, taskCode,
+                    "数据同步任务异常: " + taskCode,
+                    String.format("任务 %s (%s -> %s, runId=%s) 执行失败：%s", taskCode, srcTable, tgtTable, runId, message));
         }
 
         long costMs = System.currentTimeMillis() - start;
         metaJdbc.update(
-                "INSERT INTO dmp_sync_execution_log (run_id, task_code, trigger_type, read_rows, written_rows, dirty_rows, write_strategy, prev_watermark, new_watermark, status, message, duration_ms) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO dmp_sync_execution_log (run_id, task_code, trigger_type, read_rows, written_rows, dirty_rows, write_strategy, evolved_columns, retry_count, resumed_from_run_id, prev_watermark, new_watermark, status, message, duration_ms) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 runId, taskCode, triggerType == null ? "MANUAL" : triggerType, readRows, writtenRows, dirtyRows,
-                writeStrategy, prevWatermark, newWatermark, status, message, costMs);
+                writeStrategy, evolvedColumns.isEmpty() ? null : String.join(",", evolvedColumns), retryCount,
+                resumeMode ? resumeFromRunId : null, prevWatermark, newWatermark, status, message, costMs);
 
         if ("FAILED".equals(status)) {
             throw new IllegalStateException("集成任务执行失败: " + message);
@@ -728,11 +894,52 @@ public class DataIntegrationService {
         summary.put("usedDuckDbAppender", usedAppender);
         summary.put("atomicSwapped", atomicSwapped);
         summary.put("writeStrategy", writeStrategy);
+        summary.put("evolvedColumns", evolvedColumns);
+        summary.put("retryCount", retryCount);
+        summary.put("totalShards", totalShards);
+        summary.put("completedShards", completedShards);
+        summary.put("skippedShards", skippedShards);
+        summary.put("resumedFromRunId", resumeMode ? resumeFromRunId : null);
         summary.put("prevWatermark", prevWatermark);
+        summary.put("effectiveWatermark", effectiveWatermark);
+        summary.put("watermarkLookbackSec", watermarkLookbackSec);
         summary.put("newWatermark", newWatermark);
+        if (dqcSummary != null) {
+            summary.put("dqc", dqcSummary);
+        }
         summary.put("durationMs", costMs);
         summary.put("status", status);
         return summary;
+    }
+
+    private synchronized void upsertShardCheckpoint(String runId, String taskCode, HighSpeedSyncEngine.ShardProgress p) {
+        try {
+            metaJdbc.update(
+                    "MERGE INTO dmp_sync_shard_checkpoint (run_id, task_code, shard_index, shard_total, range_low, range_high, shard_sql, status, read_rows, written_rows, dirty_rows, retry_count, error_message, updated_at) " +
+                    "KEY (run_id, shard_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                    runId, taskCode, p.shardIndex(), p.shardTotal(), p.rangeLow(), p.rangeHigh(),
+                    p.shardSql(), p.status(), p.readRows(), p.writtenRows(), p.dirtyRows(),
+                    p.retryCount(), p.errorMessage());
+        } catch (Exception e) {
+            log.debug("Failed to persist shard checkpoint ({}#{}): {}", runId, p.shardIndex(), e.getMessage());
+        }
+    }
+
+    public List<Map<String, Object>> listShardCheckpoints(String taskCode, String runId, int limit) {
+        int safeLimit = Math.min(Math.max(limit, 1), 200);
+        StringBuilder sql = new StringBuilder("SELECT * FROM dmp_sync_shard_checkpoint WHERE 1=1 ");
+        List<Object> args = new ArrayList<>();
+        if (taskCode != null && !taskCode.isBlank()) {
+            sql.append("AND task_code = ? ");
+            args.add(taskCode.trim());
+        }
+        if (runId != null && !runId.isBlank()) {
+            sql.append("AND run_id = ? ");
+            args.add(runId.trim());
+        }
+        sql.append("ORDER BY id DESC, shard_index ASC LIMIT ?");
+        args.add(safeLimit);
+        return metaJdbc.queryForList(sql.toString(), args.toArray());
     }
 
     public List<Map<String, Object>> listDirtyRecords(String taskCode, String runId, int limit) {
@@ -761,8 +968,108 @@ public class DataIntegrationService {
         return metaJdbc.queryForList("SELECT * FROM dmp_sync_execution_log ORDER BY id DESC LIMIT ?", safeLimit);
     }
 
-    private String buildSelectSql(String srcTable, List<Map<String, Object>> mappings,
-                                  String whereClause, String syncMode, String incCol, String prevWatermark) {
+    private Map<String, Object> runAutoDqcForTarget(String tgtDsCode, String tgtTable, String taskCode) {
+        String schema = tgtTable.contains(".") ? tgtTable.substring(0, tgtTable.indexOf('.')).trim() : null;
+        String table = tgtTable.contains(".") ? tgtTable.substring(tgtTable.indexOf('.') + 1).trim() : tgtTable.trim();
+        List<Long> ids;
+        if (schema != null && !schema.isBlank()) {
+            ids = metaJdbc.queryForList(
+                    "SELECT t.id FROM dmp_table_asset t JOIN dmp_datasource d ON t.datasource_id = d.id " +
+                    "WHERE d.code = ? AND LOWER(t.schema_name) = LOWER(?) AND LOWER(t.table_name) = LOWER(?) ORDER BY t.id DESC LIMIT 1",
+                    Long.class, tgtDsCode, schema, table);
+        } else {
+            ids = metaJdbc.queryForList(
+                    "SELECT t.id FROM dmp_table_asset t JOIN dmp_datasource d ON t.datasource_id = d.id " +
+                    "WHERE d.code = ? AND LOWER(t.table_name) = LOWER(?) ORDER BY t.id DESC LIMIT 1",
+                    Long.class, tgtDsCode, table);
+        }
+        if (ids.isEmpty()) {
+            return Map.of("status", "SKIPPED", "totalRules", 0, "passedCount", 0, "failedCount", 0,
+                    "reason", "目标表 " + tgtTable + " 尚未注册资产目录");
+        }
+        Long tableId = ids.get(0);
+        List<Map<String, Object>> results = dqcRuleEngine.runRulesForTable(tableId);
+        int passed = 0;
+        int failed = 0;
+        List<String> failedCodes = new ArrayList<>();
+        for (Map<String, Object> r : results) {
+            String st = String.valueOf(r.getOrDefault("status", ""));
+            if ("PASSED".equalsIgnoreCase(st)) {
+                passed++;
+            } else {
+                failed++;
+                failedCodes.add(String.valueOf(r.getOrDefault("ruleCode", "unknown")));
+            }
+        }
+        if (failed > 0) {
+            notifySyncAlert("SYNC_DQC", taskCode,
+                    "同步后 DQC 质量校验告警: " + taskCode,
+                    String.format("任务 %s 目标表 %s 触发自动 DQC，共 %d 条规则，失败 %d 条（%s）",
+                            taskCode, tgtTable, results.size(), failed, String.join(", ", failedCodes)));
+        }
+        Map<String, Object> dqc = new LinkedHashMap<>();
+        dqc.put("tableId", tableId);
+        dqc.put("totalRules", results.size());
+        dqc.put("passedCount", passed);
+        dqc.put("failedCount", failed);
+        dqc.put("status", results.isEmpty() ? "NO_RULES" : (failed > 0 ? "WARN" : "PASSED"));
+        dqc.put("results", results);
+        return dqc;
+    }
+
+    private void notifySyncAlert(String sourceType, String taskCode, String title, String content) {
+        if (alertNotificationService == null) return;
+        try {
+            alertNotificationService.notifyFailure(sourceType, taskCode, title, content);
+        } catch (Exception e) {
+            log.warn("Failed to push sync alert for {}: {}", taskCode, e.getMessage());
+        }
+    }
+
+    /**
+     * 计算回溯后的有效水位线：支持 TIMESTAMP（空格或 T 分隔）、DATE（按天回溯）与纯数字/Epoch 水位线。
+     */
+    public static String computeEffectiveWatermark(String prevWatermark, long lookbackSec) {
+        if (prevWatermark == null || prevWatermark.isBlank() || lookbackSec <= 0) {
+            return prevWatermark == null ? "" : prevWatermark.trim();
+        }
+        String w = prevWatermark.trim();
+        if (w.matches("^-?\\d+$")) {
+            try {
+                return String.valueOf(Long.parseLong(w) - lookbackSec);
+            } catch (Exception ignored) {
+                return w;
+            }
+        }
+        if (w.length() == 10 && w.matches("^\\d{4}-\\d{2}-\\d{2}$")) {
+            try {
+                LocalDate d = LocalDate.parse(w);
+                long days = lookbackSec >= 86400L ? (lookbackSec / 86400L) : 0L;
+                return d.minusDays(days).toString();
+            } catch (Exception ignored) {
+                return w;
+            }
+        }
+        boolean usesSpace = w.contains(" ") && !w.contains("T");
+        String isoCandidate = usesSpace ? w.replace(' ', 'T') : w;
+        try {
+            LocalDateTime ldt = LocalDateTime.parse(isoCandidate);
+            LocalDateTime shifted = ldt.minusSeconds(lookbackSec);
+            if (usesSpace) {
+                DateTimeFormatter fmt = w.contains(".")
+                        ? DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
+                        : DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+                return shifted.format(fmt);
+            }
+            return shifted.toString();
+        } catch (Exception ignored) {
+            return w;
+        }
+    }
+
+    public String buildSelectSql(String srcTable, List<Map<String, Object>> mappings,
+                                 String whereClause, String syncMode, String incCol,
+                                 String prevWatermark, long watermarkLookbackSec) {
         List<String> projections = new ArrayList<>();
         for (Map<String, Object> m : mappings) {
             if (Boolean.FALSE.equals(m.get("enabled"))) continue;
@@ -783,7 +1090,13 @@ public class DataIntegrationService {
             conds.add("(" + whereClause + ")");
         }
         if (!"FULL".equals(syncMode) && !incCol.isBlank() && !prevWatermark.isBlank()) {
-            conds.add(incCol + " > '" + prevWatermark.replace("'", "''") + "'");
+            String effectiveWm = computeEffectiveWatermark(prevWatermark, watermarkLookbackSec);
+            String op = watermarkLookbackSec > 0 ? " >= " : " > ";
+            if (effectiveWm.matches("^-?\\d+$")) {
+                conds.add(incCol + op + effectiveWm);
+            } else {
+                conds.add(incCol + op + "'" + effectiveWm.replace("'", "''") + "'");
+            }
         }
         if (!conds.isEmpty()) {
             sql.append(" WHERE ").append(String.join(" AND ", conds));

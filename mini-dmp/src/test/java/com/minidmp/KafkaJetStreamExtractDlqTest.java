@@ -1,7 +1,9 @@
 package com.minidmp;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.minidmp.config.DuckDbConfig;
 import com.minidmp.engine.DuckDbQueryEngine;
+import com.minidmp.scheduler.AlertNotificationService;
 import com.minidmp.streaming.KafkaJetStreamService;
 import com.minidmp.streaming.KafkaJetStreamService.FieldExtractionRule;
 import com.minidmp.streaming.KafkaJetStreamService.KafkaRecordEnvelope;
@@ -32,6 +34,7 @@ class KafkaJetStreamExtractDlqTest {
 
     private Path tmpDuckDb;
     private DuckDbConfig duckDbConfig;
+    private AlertNotificationService alertService;
     private KafkaJetStreamService service;
 
     @BeforeEach
@@ -48,7 +51,11 @@ class KafkaJetStreamExtractDlqTest {
         ReflectionTestUtils.setField(duckDbConfig, "autoInitSample", false);
         DuckDbQueryEngine duckDbQueryEngine = new DuckDbQueryEngine(duckDbConfig);
 
-        service = new KafkaJetStreamService(metaJdbc, null, duckDbConfig, duckDbQueryEngine, null);
+        alertService = new AlertNotificationService(metaJdbc, new ObjectMapper());
+        alertService.initTablesAndSeed();
+        KafkaJetStreamService.resetAlertThrottle();
+
+        service = new KafkaJetStreamService(metaJdbc, null, duckDbConfig, duckDbQueryEngine, null, alertService);
         service.initSchemaAndSeed();
     }
 
@@ -160,5 +167,71 @@ class KafkaJetStreamExtractDlqTest {
         Map<String, Object> clearRes = service.clearDlqRecords("kafka_trade_events_to_ods", "REPLAYED");
         assertEquals(1, ((Number) clearRes.get("deletedCount")).intValue());
         assertEquals(0, service.listDlqRecords("kafka_trade_events_to_ods", "REPLAYED", 50).size());
+    }
+
+    @Test
+    void testPrimaryKeyIdempotentUpsertAndDlqAlertPush() {
+        List<Map<String, Object>> mappings = List.of(
+                Map.of("jsonPath", "$.order_id", "targetCol", "order_id", "dataType", "VARCHAR", "required", true),
+                Map.of("jsonPath", "$.pay_amt", "targetCol", "pay_amt", "dataType", "DOUBLE", "required", true),
+                Map.of("jsonPath", "$.status", "targetCol", "status", "dataType", "VARCHAR", "required", false, "defaultValue", "PAID")
+        );
+        service.saveJob(Map.of(
+                "jobCode", "kafka_upsert_orders",
+                "jobName", "订单主键幂等流",
+                "kafkaDsCode", "ds_kafka_demo",
+                "topic", "ods_trade_upsert",
+                "targetTable", "ods.ods_kafka_upsert_orders",
+                "writeMode", "UPSERT",
+                "primaryKeyCol", "order_id",
+                "fieldMappings", mappings,
+                "keepRawPayload", true,
+                "dlqEnabled", true
+        ));
+
+        String upsertSql = KafkaJetStreamService.buildWriteSql("ods.ods_kafka_upsert_orders",
+                List.of(new FieldExtractionRule("$.order_id", "order_id", "VARCHAR", true, null),
+                        new FieldExtractionRule("$.pay_amt", "pay_amt", "DOUBLE", true, null)),
+                true, "UPSERT", "order_id");
+        assertTrue(upsertSql.contains("ON CONFLICT (order_id) DO UPDATE SET"));
+
+        List<KafkaRecordEnvelope> batch1 = List.of(
+                new KafkaRecordEnvelope("ods_trade_upsert", 0, 1, "ORD-1", "{\"order_id\":\"ORD-1\",\"pay_amt\":100.0,\"status\":\"INIT\"}"),
+                new KafkaRecordEnvelope("ods_trade_upsert", 0, 2, "ORD-2", "{\"order_id\":\"ORD-2\",\"pay_amt\":200.0,\"status\":\"PAID\"}"),
+                new KafkaRecordEnvelope("ods_trade_upsert", 0, 3, "ORD-1", "{\"order_id\":\"ORD-1\",\"pay_amt\":150.0,\"status\":\"PAID\"}"),
+                new KafkaRecordEnvelope("ods_trade_upsert", 0, 4, "BAD-1", "{\"order_id\":\"ORD-BAD\",\"pay_amt\":\"NaN\"}")
+        );
+        Map<String, Object> r1 = service.processEnvelopeBatch("kafka_upsert_orders", batch1);
+        assertEquals(2L, ((Number) r1.get("writtenRows")).longValue());
+        assertEquals(1L, ((Number) r1.get("dlqRows")).longValue());
+
+        List<Map<String, Object>> alerts = alertService.listAlertLogs(20);
+        assertTrue(alerts.stream().anyMatch(a -> "KAFKA_DLQ".equals(a.get("source_type"))
+                && "kafka_upsert_orders".equals(a.get("source_code"))));
+
+        List<KafkaRecordEnvelope> batch2 = List.of(
+                new KafkaRecordEnvelope("ods_trade_upsert", 0, 5, "ORD-2", "{\"order_id\":\"ORD-2\",\"pay_amt\":280.0,\"status\":\"REFUNDED\"}"),
+                new KafkaRecordEnvelope("ods_trade_upsert", 0, 6, "ORD-3", "{\"order_id\":\"ORD-3\",\"pay_amt\":300.0,\"status\":\"PAID\"}")
+        );
+        service.processEnvelopeBatch("kafka_upsert_orders", batch2);
+
+        List<Map<String, Object>> rows = service.previewTargetTable("kafka_upsert_orders", 20);
+        assertEquals(3, rows.size());
+        Map<String, Object> ord1 = rows.stream().filter(r -> "ORD-1".equals(r.get("order_id"))).findFirst().orElseThrow();
+        Map<String, Object> ord2 = rows.stream().filter(r -> "ORD-2".equals(r.get("order_id"))).findFirst().orElseThrow();
+        assertEquals(150.0, ((Number) ord1.get("pay_amt")).doubleValue(), 0.001);
+        assertEquals(280.0, ((Number) ord2.get("pay_amt")).doubleValue(), 0.001);
+        assertEquals("REFUNDED", ord2.get("status"));
+
+        Long dlqId = ((Number) service.listDlqRecords("kafka_upsert_orders", "PENDING", 10).get(0).get("id")).longValue();
+        Map<String, Object> replay = service.replayDlqRecords("kafka_upsert_orders", List.of(dlqId),
+                "{\"order_id\":\"ORD-1\",\"pay_amt\":999.0,\"status\":\"FIXED\"}");
+        assertEquals(1, ((Number) replay.get("replayedCount")).intValue());
+
+        List<Map<String, Object>> rowsAfterReplay = service.previewTargetTable("kafka_upsert_orders", 20);
+        assertEquals(3, rowsAfterReplay.size());
+        Map<String, Object> ord1After = rowsAfterReplay.stream().filter(r -> "ORD-1".equals(r.get("order_id"))).findFirst().orElseThrow();
+        assertEquals(999.0, ((Number) ord1After.get("pay_amt")).doubleValue(), 0.001);
+        assertEquals("FIXED", ord1After.get("status"));
     }
 }

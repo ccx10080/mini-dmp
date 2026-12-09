@@ -296,6 +296,33 @@
           </a-col>
         </a-row>
 
+        <a-row :gutter="12">
+          <a-col :span="6">
+            <a-form-item label="水位回溯窗口（秒）">
+              <a-input-number v-model="form.watermarkLookbackSec" :min="0" :step="60" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="6">
+            <a-form-item label="源表加列演进">
+              <a-select v-model="form.schemaEvolution">
+                <a-option value="ADD_COLUMN">自动加列（推荐）</a-option>
+                <a-option value="IGNORE">忽略新增列</a-option>
+                <a-option value="STRICT">严格阻断</a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="6">
+            <a-form-item label="分片重试次数（0~5）">
+              <a-input-number v-model="form.maxRetries" :min="0" :max="5" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="6">
+            <a-form-item label="初始退避（ms）">
+              <a-input-number v-model="form.retryBackoffMs" :min="0" :max="30000" :step="250" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
         <a-form-item label="统一 Quartz 定时调度 Cron（留空则仅手动/批量触发）">
           <a-space direction="vertical" fill>
             <a-input v-model="form.cronExpression" placeholder="例如 0 0 2 * * ?" />
@@ -403,6 +430,7 @@ const form = reactive({
   syncMode: 'UPSERT',
   engineMode: 'JDBC',
   batchSize: 2000,
+  watermarkLookbackSec: 0,
   parallelism: 4,
   maxRowsPerSec: 0,
   maxMbPerSec: 0,
@@ -411,6 +439,9 @@ const form = reactive({
   maxDirtyRatioPct: 0,
   atomicSwap: true,
   upsertStrategy: 'AUTO',
+  schemaEvolution: 'ADD_COLUMN',
+  maxRetries: 2,
+  retryBackoffMs: 500,
   cronExpression: '',
   autoLineage: true,
   autoMetadata: true,
@@ -603,6 +634,7 @@ async function submitBatch() {
       syncMode: form.syncMode,
       engineMode: form.engineMode,
       batchSize: form.batchSize,
+      watermarkLookbackSec: form.watermarkLookbackSec,
       parallelism: form.parallelism,
       maxRowsPerSec: form.maxRowsPerSec,
       maxBytesPerSec: (form.maxMbPerSec || 0) * 1024 * 1024,
@@ -611,6 +643,9 @@ async function submitBatch() {
       maxDirtyRatio: Number(((form.maxDirtyRatioPct || 0) / 100).toFixed(4)),
       atomicSwap: form.atomicSwap,
       upsertStrategy: form.upsertStrategy,
+      schemaEvolution: form.schemaEvolution,
+      maxRetries: form.maxRetries,
+      retryBackoffMs: form.retryBackoffMs,
       cronExpression: form.cronExpression,
       autoLineage: form.autoLineage,
       autoMetadata: form.autoMetadata,

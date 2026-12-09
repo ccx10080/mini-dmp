@@ -250,6 +250,19 @@ export const dmpApi = {
     }),
   deleteSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}`, { method: 'DELETE' }),
   runSyncTask: (code: string) => apiRequest(`/api/v1/integration/tasks/${encodeURIComponent(code)}/run`, { method: 'POST' }),
+  resumeSyncTask: (code: string, runId?: string) =>
+    apiRequest<any>(`/api/v1/integration/tasks/${encodeURIComponent(code)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify(runId ? { runId } : {}),
+    }),
+  listSyncCheckpoints: (params?: { taskCode?: string; runId?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.taskCode) qs.set('taskCode', params.taskCode);
+    if (params?.runId) qs.set('runId', params.runId);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const s = qs.toString();
+    return apiRequest<{ items: any[] }>(`/api/v1/integration/checkpoints${s ? `?${s}` : ''}`);
+  },
   listSyncLogs: () => apiRequest<{ items: any[] }>('/api/v1/integration/logs'),
   listSyncDirtyRecords: (params?: { taskCode?: string; runId?: string; limit?: number }) => {
     const qs = new URLSearchParams();
@@ -376,6 +389,8 @@ export const dmpApi = {
     apiRequest<any>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/stop`, { method: 'POST' }),
   pollCdcStream: (code: string) =>
     apiRequest<any>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/poll`, { method: 'POST' }),
+  resetCdcSnapshot: (code: string) =>
+    apiRequest<any>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/reset-snapshot`, { method: 'POST' }),
   listCdcEvents: (code: string) =>
     apiRequest<{ items: any[] }>(`/api/v1/cdc/streams/${encodeURIComponent(code)}/events?limit=50`),
   getOracleCdcGuide: () => apiRequest<any>('/api/v1/cdc/oracle-guide'),

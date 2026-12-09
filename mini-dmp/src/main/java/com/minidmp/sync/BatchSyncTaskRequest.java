@@ -41,6 +41,7 @@ public class BatchSyncTaskRequest {
     private String engineMode = "JDBC";
 
     private Integer batchSize = 2000;
+    private Long watermarkLookbackSec = 0L;
     private Integer parallelism = 4;
     private Long maxRowsPerSec = 0L;
     private Long maxBytesPerSec = 0L;
@@ -49,6 +50,9 @@ public class BatchSyncTaskRequest {
     private Double maxDirtyRatio = 0.0;
     private Boolean atomicSwap = true;
     private String upsertStrategy = "AUTO";
+    private String schemaEvolution = "ADD_COLUMN";
+    private Integer maxRetries = 2;
+    private Long retryBackoffMs = 500L;
     private String cronExpression;
     private Boolean autoLineage = true;
     private Boolean autoMetadata = true;
@@ -138,6 +142,9 @@ public class BatchSyncTaskRequest {
     public Integer getBatchSize() { return batchSize; }
     public void setBatchSize(Integer batchSize) { this.batchSize = batchSize; }
 
+    public Long getWatermarkLookbackSec() { return watermarkLookbackSec; }
+    public void setWatermarkLookbackSec(Long watermarkLookbackSec) { this.watermarkLookbackSec = watermarkLookbackSec; }
+
     public Integer getParallelism() { return parallelism; }
     public void setParallelism(Integer parallelism) { this.parallelism = parallelism; }
 
@@ -161,6 +168,15 @@ public class BatchSyncTaskRequest {
 
     public String getUpsertStrategy() { return upsertStrategy; }
     public void setUpsertStrategy(String upsertStrategy) { this.upsertStrategy = upsertStrategy; }
+
+    public String getSchemaEvolution() { return schemaEvolution; }
+    public void setSchemaEvolution(String schemaEvolution) { this.schemaEvolution = schemaEvolution; }
+
+    public Integer getMaxRetries() { return maxRetries; }
+    public void setMaxRetries(Integer maxRetries) { this.maxRetries = maxRetries; }
+
+    public Long getRetryBackoffMs() { return retryBackoffMs; }
+    public void setRetryBackoffMs(Long retryBackoffMs) { this.retryBackoffMs = retryBackoffMs; }
 
     public String getCronExpression() { return cronExpression; }
     public void setCronExpression(String cronExpression) { this.cronExpression = cronExpression; }

@@ -84,16 +84,14 @@
             <artifactId>jackson-dataformat-yaml</artifactId>
         </dependency>
 
-        <!-- 外部数据库 JDBC 驱动（PostgreSQL / MySQL），供多引擎路由与后续外置元数据库使用 -->
+        <!-- 外部数据库 JDBC 驱动（PostgreSQL / MySQL），PostgreSQL 驱动内置逻辑复制 API（PGReplicationConnection） -->
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>com.mysql</groupId>
             <artifactId>mysql-connector-j</artifactId>
-            <scope>runtime</scope>
         </dependency>
 
         <dependency>

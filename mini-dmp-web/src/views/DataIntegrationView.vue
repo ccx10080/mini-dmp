@@ -196,12 +196,102 @@
               <span v-else style="opacity: 0.45">-</span>
             </template>
           </a-table-column>
-          <a-table-column title="新水位线" data-index="new_watermark" :width="125" />
-          <a-table-column title="耗时(ms)" data-index="duration_ms" :width="85" />
+          <a-table-column title="演进 / 重试" :width="145" ellipsis tooltip>
+            <template #cell="{ record }">
+              <a-space size="mini" wrap>
+                <a-tag v-if="record.evolved_columns" size="small" color="purple" bordered>+列: {{ record.evolved_columns }}</a-tag>
+                <a-tag v-if="Number(record.retry_count || 0) > 0" size="small" color="gold" bordered>重试 {{ record.retry_count }} 次</a-tag>
+                <a-tag v-if="record.resumed_from_run_id" size="small" color="cyan" bordered>续传</a-tag>
+                <span v-if="!record.evolved_columns && !Number(record.retry_count || 0) && !record.resumed_from_run_id" style="opacity: 0.45">-</span>
+              </a-space>
+            </template>
+          </a-table-column>
+          <a-table-column title="新水位线" data-index="new_watermark" :width="115" />
+          <a-table-column title="耗时(ms)" data-index="duration_ms" :width="80" />
           <a-table-column title="执行说明" data-index="message" ellipsis tooltip />
+          <a-table-column title="操作" :width="155">
+            <template #cell="{ record }">
+              <a-space size="mini">
+                <a-button v-if="record.run_id" size="mini" @click="openCheckpointDrawer(record)">分片</a-button>
+                <a-button
+                  v-if="record.status === 'FAILED' && record.run_id"
+                  size="mini"
+                  type="outline"
+                  status="warning"
+                  :loading="resumingRunId === record.run_id"
+                  @click="resumeRun(record)"
+                >
+                  断点续传
+                </a-button>
+              </a-space>
+            </template>
+          </a-table-column>
         </template>
       </a-table>
     </div>
+
+    <!-- 分片级断点进度抽屉 -->
+    <a-drawer
+      v-model:visible="ckptDrawerVisible"
+      :title="`分片断点进度 · ${activeCkptRun ? activeCkptRun.task_code : ''}`"
+      :width="860"
+      :footer="false"
+    >
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px">
+        <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+          批次：{{ activeCkptRun?.run_id || '-' }}（共 {{ checkpoints.length }} 个分片）
+        </span>
+        <a-space>
+          <a-button
+            v-if="activeCkptRun?.status === 'FAILED'"
+            size="mini"
+            type="primary"
+            status="warning"
+            :loading="resumingRunId === activeCkptRun?.run_id"
+            @click="activeCkptRun && resumeRun(activeCkptRun)"
+          >
+            从失败分片断点续传
+          </a-button>
+          <a-button size="mini" :loading="ckptLoading" @click="activeCkptRun && openCheckpointDrawer(activeCkptRun)">刷新</a-button>
+        </a-space>
+      </div>
+      <a-table
+        :data="checkpoints"
+        :loading="ckptLoading"
+        :pagination="{ pageSize: 12 }"
+        size="small"
+        :bordered="{ wrapper: true, cell: false }"
+      >
+        <template #columns>
+          <a-table-column title="分片" :width="75">
+            <template #cell="{ record }">#{{ record.shard_index }} / {{ record.shard_total }}</template>
+          </a-table-column>
+          <a-table-column title="分片区间" :width="150">
+            <template #cell="{ record }">
+              <span v-if="record.range_low !== null && record.range_low !== undefined" style="font-family: monospace; font-size: 12px">
+                [{{ record.range_low }}, {{ record.range_high }}]
+              </span>
+              <span v-else style="opacity: 0.5">全表流式</span>
+            </template>
+          </a-table-column>
+          <a-table-column title="状态" :width="105">
+            <template #cell="{ record }">
+              <a-tag
+                :color="record.status === 'COMPLETED' ? 'green' : record.status === 'FAILED' ? 'red' : record.status === 'RUNNING' ? 'arcoblue' : 'gray'"
+                bordered
+              >
+                {{ record.status }}
+              </a-tag>
+            </template>
+          </a-table-column>
+          <a-table-column title="读 / 写 / 脏" :width="125">
+            <template #cell="{ record }">{{ record.read_rows }} / {{ record.written_rows }} / {{ record.dirty_rows }}</template>
+          </a-table-column>
+          <a-table-column title="重试" data-index="retry_count" :width="65" />
+          <a-table-column title="异常说明" data-index="error_message" ellipsis tooltip />
+        </template>
+      </a-table>
+    </a-drawer>
 
     <!-- 脏数据容错审计抽屉 -->
     <a-drawer
@@ -375,12 +465,17 @@
             </a-col>
           </a-row>
           <a-row :gutter="12">
-            <a-col :span="12">
-              <a-form-item label="当前水位线（运行后自动推进）">
+            <a-col :span="8">
+              <a-form-item label="当前水位线（自动推进）">
                 <a-input v-model="form.lastWatermark" placeholder="留空表示首次全量拉取" />
               </a-form-item>
             </a-col>
-            <a-col :span="12">
+            <a-col :span="8">
+              <a-form-item label="水位回溯窗口（秒，防漏数）">
+                <a-input-number v-model="form.watermarkLookbackSec" :min="0" :step="60" placeholder="0=不回溯" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
               <a-form-item label="每批提交行数（Batch Size）">
                 <a-input-number v-model="form.batchSize" :min="100" :max="50000" />
               </a-form-item>
@@ -437,6 +532,27 @@
                   <a-option value="AUTO">原生方言下推（推荐）</a-option>
                   <a-option value="DELETE_INSERT">先删后插（兼容）</a-option>
                 </a-select>
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-row :gutter="12">
+            <a-col :span="8">
+              <a-form-item label="源表加列演进（Schema Evolution）">
+                <a-select v-model="form.schemaEvolution">
+                  <a-option value="ADD_COLUMN">自动加列（ADD_COLUMN · 推荐）</a-option>
+                  <a-option value="IGNORE">忽略新增列（IGNORE）</a-option>
+                  <a-option value="STRICT">严格阻断（STRICT）</a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="单分片失败退避重试次数（0~5）">
+                <a-input-number v-model="form.maxRetries" :min="0" :max="5" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="初始退避间隔（ms，指数退避）">
+                <a-input-number v-model="form.retryBackoffMs" :min="0" :max="30000" :step="250" />
               </a-form-item>
             </a-col>
           </a-row>
@@ -591,6 +707,11 @@ const dirtyDrawerVisible = ref(false);
 const dirtyLoading = ref(false);
 const dirtyRecords = ref<any[]>([]);
 const activeDirtyRun = ref<any>(null);
+const ckptDrawerVisible = ref(false);
+const ckptLoading = ref(false);
+const checkpoints = ref<any[]>([]);
+const activeCkptRun = ref<any>(null);
+const resumingRunId = ref('');
 
 const form = reactive({
   taskCode: '',
@@ -607,6 +728,7 @@ const form = reactive({
   incrementalCol: '',
   primaryKeyCol: '',
   lastWatermark: '',
+  watermarkLookbackSec: 0,
   batchSize: 2000,
   splitPk: '',
   parallelism: 4,
@@ -617,6 +739,9 @@ const form = reactive({
   maxDirtyRatioPct: 0,
   atomicSwap: true,
   upsertStrategy: 'AUTO',
+  schemaEvolution: 'ADD_COLUMN',
+  maxRetries: 2,
+  retryBackoffMs: 500,
   cronExpression: '',
   autoLineage: true,
   autoMetadata: true,
@@ -701,6 +826,7 @@ async function openWizard(record: any | null) {
     form.incrementalCol = record.incremental_col || '';
     form.primaryKeyCol = record.primary_key_col || '';
     form.lastWatermark = record.last_watermark || '';
+    form.watermarkLookbackSec = Number(record.watermark_lookback_sec || 0);
     form.batchSize = record.batch_size || 2000;
     form.splitPk = record.split_pk || '';
     form.parallelism = record.parallelism || 4;
@@ -711,6 +837,9 @@ async function openWizard(record: any | null) {
     form.maxDirtyRatioPct = Math.round(Number(record.max_dirty_ratio || 0) * 100);
     form.atomicSwap = record.atomic_swap === undefined ? true : Boolean(record.atomic_swap);
     form.upsertStrategy = record.upsert_strategy || 'AUTO';
+    form.schemaEvolution = record.schema_evolution || 'ADD_COLUMN';
+    form.maxRetries = record.max_retries === undefined ? 2 : Number(record.max_retries);
+    form.retryBackoffMs = record.retry_backoff_ms === undefined ? 500 : Number(record.retry_backoff_ms);
     form.cronExpression = record.cron_expression || '';
     form.autoLineage = Boolean(record.auto_lineage);
     form.autoMetadata = Boolean(record.auto_metadata);
@@ -732,6 +861,7 @@ async function openWizard(record: any | null) {
       incrementalCol: '',
       primaryKeyCol: '',
       lastWatermark: '',
+      watermarkLookbackSec: 0,
       batchSize: 2000,
       splitPk: '',
       parallelism: 4,
@@ -742,6 +872,9 @@ async function openWizard(record: any | null) {
       maxDirtyRatioPct: 0,
       atomicSwap: true,
       upsertStrategy: 'AUTO',
+      schemaEvolution: 'ADD_COLUMN',
+      maxRetries: 2,
+      retryBackoffMs: 500,
       cronExpression: '',
       autoLineage: true,
       autoMetadata: true,
@@ -767,6 +900,42 @@ async function openDirtyDrawer(logRow: any) {
     Message.error(`加载脏数据审计失败：${e.message}`);
   } finally {
     dirtyLoading.value = false;
+  }
+}
+
+async function openCheckpointDrawer(logRow: any) {
+  activeCkptRun.value = logRow;
+  ckptDrawerVisible.value = true;
+  ckptLoading.value = true;
+  try {
+    const res = await dmpApi.listSyncCheckpoints({
+      taskCode: logRow.task_code,
+      runId: logRow.run_id || undefined,
+      limit: 100,
+    });
+    checkpoints.value = res.items || [];
+  } catch (e: any) {
+    Message.error(`加载分片进度失败：${e.message}`);
+  } finally {
+    ckptLoading.value = false;
+  }
+}
+
+async function resumeRun(logRow: any) {
+  if (!logRow?.task_code) return;
+  resumingRunId.value = logRow.run_id || logRow.task_code;
+  try {
+    const res = await dmpApi.resumeSyncTask(logRow.task_code, logRow.run_id || undefined);
+    Message.success(
+      `断点续传完成：跳过 ${res.skippedShards || 0} 片，重跑写入 ${res.writtenRows} 行（${res.durationMs}ms）`
+    );
+    ckptDrawerVisible.value = false;
+    await loadAll();
+  } catch (e: any) {
+    Message.error(`断点续传失败：${e.message}`);
+    await loadAll();
+  } finally {
+    resumingRunId.value = '';
   }
 }
 

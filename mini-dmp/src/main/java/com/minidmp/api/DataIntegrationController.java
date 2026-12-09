@@ -66,6 +66,23 @@ public class DataIntegrationController {
         return ok(service.executeTask(taskCode, "MANUAL"));
     }
 
+    @PostMapping("/tasks/{taskCode}/resume")
+    public Map<String, Object> resumeTask(@PathVariable String taskCode,
+                                          @RequestParam(required = false) String runId,
+                                          @RequestBody(required = false) Map<String, Object> body) {
+        String resolvedRunId = (runId != null && !runId.isBlank())
+                ? runId
+                : (body != null && body.get("runId") != null ? String.valueOf(body.get("runId")) : null);
+        return ok(service.resumeTask(taskCode, resolvedRunId));
+    }
+
+    @GetMapping("/checkpoints")
+    public Map<String, Object> listCheckpoints(@RequestParam(required = false) String taskCode,
+                                               @RequestParam(required = false) String runId,
+                                               @RequestParam(defaultValue = "100") int limit) {
+        return ok(Map.of("items", service.listShardCheckpoints(taskCode, runId, limit)));
+    }
+
     @GetMapping("/logs")
     public Map<String, Object> listLogs(@RequestParam(required = false) String taskCode,
                                         @RequestParam(defaultValue = "50") int limit) {

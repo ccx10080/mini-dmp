@@ -44,6 +44,8 @@ public class SyncTaskRequest {
     private String incrementalCol;
     private String primaryKeyCol;
     private String lastWatermark;
+    /** 增量水位线回溯窗口秒数（防长事务/时钟漂移漏数，配合 UPSERT 自动去重） */
+    private Long watermarkLookbackSec = 0L;
     private Integer batchSize = 2000;
     private String splitPk;
     private Integer parallelism = 4;
@@ -54,6 +56,12 @@ public class SyncTaskRequest {
     private Double maxDirtyRatio = 0.0;
     private Boolean atomicSwap = true;
     private String upsertStrategy = "AUTO";
+    /** ADD_COLUMN（自动加列）/ IGNORE（忽略新增列）/ STRICT（严格阻断） */
+    private String schemaEvolution = "ADD_COLUMN";
+    /** 单分片失败最大退避重试次数（0~5） */
+    private Integer maxRetries = 2;
+    /** 初始重试退避毫秒数（指数退避） */
+    private Long retryBackoffMs = 500L;
     private String cronExpression;
     private Boolean autoLineage = true;
     private Boolean autoMetadata = true;
@@ -104,6 +112,9 @@ public class SyncTaskRequest {
     public String getLastWatermark() { return lastWatermark; }
     public void setLastWatermark(String lastWatermark) { this.lastWatermark = lastWatermark; }
 
+    public Long getWatermarkLookbackSec() { return watermarkLookbackSec; }
+    public void setWatermarkLookbackSec(Long watermarkLookbackSec) { this.watermarkLookbackSec = watermarkLookbackSec; }
+
     public Integer getBatchSize() { return batchSize; }
     public void setBatchSize(Integer batchSize) { this.batchSize = batchSize; }
 
@@ -133,6 +144,15 @@ public class SyncTaskRequest {
 
     public String getUpsertStrategy() { return upsertStrategy; }
     public void setUpsertStrategy(String upsertStrategy) { this.upsertStrategy = upsertStrategy; }
+
+    public String getSchemaEvolution() { return schemaEvolution; }
+    public void setSchemaEvolution(String schemaEvolution) { this.schemaEvolution = schemaEvolution; }
+
+    public Integer getMaxRetries() { return maxRetries; }
+    public void setMaxRetries(Integer maxRetries) { this.maxRetries = maxRetries; }
+
+    public Long getRetryBackoffMs() { return retryBackoffMs; }
+    public void setRetryBackoffMs(Long retryBackoffMs) { this.retryBackoffMs = retryBackoffMs; }
 
     public String getCronExpression() { return cronExpression; }
     public void setCronExpression(String cronExpression) { this.cronExpression = cronExpression; }
