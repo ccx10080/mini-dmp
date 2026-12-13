@@ -94,6 +94,13 @@
             <artifactId>mysql-connector-j</artifactId>
         </dependency>
 
+        <!-- PDF 导出引擎（支持中文字体子集嵌入与精确排版）：Apache PDFBox -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <version>2.0.33</version>
+        </dependency>
+
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>

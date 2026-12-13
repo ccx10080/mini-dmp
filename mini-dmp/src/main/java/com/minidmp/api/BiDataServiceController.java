@@ -22,9 +22,12 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,7 +82,7 @@ public class BiDataServiceController {
     @GetMapping("/catalog/datasets")
     public Map<String, Object> listDatasets() {
         List<Map<String, Object>> models = metaJdbc.queryForList(
-                "SELECT m.model_code, m.model_name, m.domain_code, m.time_column, m.status, m.owner, t.last_sync_at " +
+                "SELECT m.model_code, m.model_name, m.domain_code, m.time_column, m.default_filter, m.status, m.owner, t.last_sync_at " +
                 "FROM dmp_semantic_model m LEFT JOIN dmp_table_asset t ON m.primary_table_id = t.id " +
                 "WHERE m.status = 'published' ORDER BY m.id ASC");
 
@@ -88,7 +91,7 @@ public class BiDataServiceController {
             Map<String, Object> item = new LinkedHashMap<>(m);
             String modelCode = String.valueOf(m.get("model_code"));
             item.put("dimensions", metaJdbc.queryForList(
-                    "SELECT dim_code, dim_name, data_type, is_time_dim, hierarchy_cfg, granularities, description " +
+                    "SELECT dim_code, dim_name, data_type, is_time_dim, hierarchy_cfg, granularities, folder, description " +
                     "FROM dmp_dimension WHERE model_code = ? ORDER BY id ASC", modelCode));
             item.put("metrics", metaJdbc.queryForList(
                     "SELECT metric_code, metric_name, metric_type, unit, format_pattern, biz_caliber, biz_owner, tech_owner, current_version " +
@@ -113,12 +116,15 @@ public class BiDataServiceController {
     public Map<String, Object> queryMetrics(
             @Valid @RequestBody MetricQueryRequest request,
             @RequestHeader(value = "X-Client-Id", defaultValue = "mini-bi-web") String clientId,
+            @RequestHeader(value = "X-Trace-Id", required = false) String clientTraceId,
             @RequestHeader(value = "X-User-Id", required = false) String userId,
             @RequestHeader(value = "X-User-Role", required = false) String userRole,
             @RequestHeader(value = "X-User-Region", required = false) String userRegion) {
 
         long start = System.currentTimeMillis();
-        String traceId = "tr_" + UUID.randomUUID().toString().substring(0, 8);
+        String traceId = (clientTraceId != null && clientTraceId.matches("^[a-zA-Z0-9_-]{4,64}$")) 
+                ? clientTraceId 
+                : "tr_" + UUID.randomUUID().toString().substring(0, 8);
 
         Map<String, String> userAttrs = new HashMap<>();
         if (userId != null) userAttrs.put("userId", decodeHeader(userId));
@@ -129,7 +135,7 @@ public class BiDataServiceController {
         String hitPreAgg = compiled.hitPreAgg();
 
         IMap<String, List<Map<String, Object>>> cache = hazelcastInstance.getMap(HazelcastConfig.METRIC_QUERY_CACHE);
-        String cacheKey = request.getModelCode() + ":" + (userRole == null ? "" : userRole) + ":" + compiledSql;
+        String cacheKey = buildCacheKey(request.getModelCode(), userRole, userAttrs.get("region"), compiledSql);
         boolean hitCache = false;
         List<Map<String, Object>> rows;
 
@@ -137,7 +143,7 @@ public class BiDataServiceController {
             rows = cache.get(cacheKey);
             hitCache = true;
         } else {
-            rows = duckDbQueryEngine.executeQuery(compiledSql);
+            rows = duckDbQueryEngine.executeQuery(traceId, compiledSql);
             if (Boolean.TRUE.equals(request.getUseCache())) {
                 cache.put(cacheKey, rows);
             }
@@ -167,6 +173,8 @@ public class BiDataServiceController {
         meta.put("hitPreAgg", hitPreAgg);
         meta.put("durationMs", durationMs);
         meta.put("compiledSql", compiledSql);
+        meta.put("prunedJoins", compiled.prunedJoins() == null ? List.of() : compiled.prunedJoins());
+        meta.put("warnings", compiled.warnings() == null ? List.of() : compiled.warnings());
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("rows", rows);
@@ -245,6 +253,127 @@ public class BiDataServiceController {
                 .header("Content-Type", contentType)
                 .header("Content-Disposition", disposition)
                 .body(stream);
+    }
+
+    /**
+     * M6.1 维度候选值级联查询接口（支持带入已有筛选上下文联动过滤、关键词模糊搜索与 RLS/CLS 隔离）。
+     */
+    @PostMapping("/catalog/dimensions/values")
+    public Map<String, Object> queryDimensionValues(
+            @RequestBody DimensionValuesRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole,
+            @RequestHeader(value = "X-User-Region", required = false) String userRegion) {
+        if (request == null || request.getModelCode() == null || request.getModelCode().isBlank()
+                || request.getDimCode() == null || request.getDimCode().isBlank()) {
+            throw new IllegalArgumentException("modelCode 与 dimCode 不能为空");
+        }
+        Map<String, String> userAttrs = new HashMap<>();
+        if (userId != null) userAttrs.put("userId", decodeHeader(userId));
+        if (userRegion != null) userAttrs.put("region", decodeHeader(userRegion));
+
+        MetricQueryRequest ctx = new MetricQueryRequest();
+        ctx.setModelCode(request.getModelCode());
+        ctx.setStartDate(request.getStartDate());
+        ctx.setEndDate(request.getEndDate());
+        ctx.setDateRangePreset(request.getDateRangePreset());
+        ctx.setFilters(request.getFilters());
+        ctx.setFilterTree(request.getFilterTree());
+
+        int limit = request.getLimit() == null ? 50 : request.getLimit();
+        String sql = sqlCompiler.compileDimensionValuesSql(
+                request.getModelCode(), request.getDimCode(), ctx,
+                request.getKeyword(), limit, userRole, userAttrs, LocalDate.now());
+        List<Map<String, Object>> rows = duckDbQueryEngine.executeQuery(sql);
+        List<Object> values = rows.stream().map(r -> r.get("val")).toList();
+        return ok(Map.of("items", values, "compiledSql", sql));
+    }
+
+    /**
+     * M6.2 单元格明细穿透接口（透视表点击单元格穿透底层明细，严格套用 RLS 行级过滤与 CLS 列级脱敏）。
+     */
+    @PostMapping("/metrics/drillthrough")
+    public Map<String, Object> drillthroughMetrics(
+            @RequestBody MetricQueryRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole,
+            @RequestHeader(value = "X-User-Region", required = false) String userRegion) {
+        if (request == null || request.getModelCode() == null || request.getModelCode().isBlank()) {
+            throw new IllegalArgumentException("modelCode 不能为空");
+        }
+        long start = System.currentTimeMillis();
+        String traceId = "tr_" + UUID.randomUUID().toString().substring(0, 8);
+
+        Map<String, String> userAttrs = new HashMap<>();
+        if (userId != null) userAttrs.put("userId", decodeHeader(userId));
+        if (userRegion != null) userAttrs.put("region", decodeHeader(userRegion));
+
+        String compiledSql = sqlCompiler.compileDrillthroughSql(request, userRole, userAttrs, LocalDate.now());
+        List<Map<String, Object>> rows = duckDbQueryEngine.executeQuery(compiledSql);
+        long durationMs = System.currentTimeMillis() - start;
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("rowCount", rows.size());
+        meta.put("durationMs", durationMs);
+        meta.put("compiledSql", compiledSql);
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("rows", rows);
+        payload.put("meta", meta);
+        return ok(traceId, payload);
+    }
+
+    /**
+     * M6.3 慢查询中止接口：按 traceId 取消正在执行的 DuckDB Statement 并释放计算资源。
+     */
+    @PostMapping("/metrics/query/{traceId}/cancel")
+    public Map<String, Object> cancelMetricQuery(@org.springframework.web.bind.annotation.PathVariable String traceId) {
+        boolean cancelled = duckDbQueryEngine.cancelQuery(traceId);
+        return ok(Map.of("traceId", traceId, "cancelled", cancelled, "activeQueries", duckDbQueryEngine.activeQueryCount()));
+    }
+
+    public static class DimensionValuesRequest {
+        private String modelCode;
+        private String dimCode;
+        private String keyword;
+        private Integer limit = 50;
+        private String startDate;
+        private String endDate;
+        private String dateRangePreset;
+        private Map<String, String> filters;
+        private MetricQueryRequest.FilterNode filterTree;
+
+        public String getModelCode() { return modelCode; }
+        public void setModelCode(String modelCode) { this.modelCode = modelCode; }
+        public String getDimCode() { return dimCode; }
+        public void setDimCode(String dimCode) { this.dimCode = dimCode; }
+        public String getKeyword() { return keyword; }
+        public void setKeyword(String keyword) { this.keyword = keyword; }
+        public Integer getLimit() { return limit; }
+        public void setLimit(Integer limit) { this.limit = limit; }
+        public String getStartDate() { return startDate; }
+        public void setStartDate(String startDate) { this.startDate = startDate; }
+        public String getEndDate() { return endDate; }
+        public void setEndDate(String endDate) { this.endDate = endDate; }
+        public String getDateRangePreset() { return dateRangePreset; }
+        public void setDateRangePreset(String dateRangePreset) { this.dateRangePreset = dateRangePreset; }
+        public Map<String, String> getFilters() { return filters; }
+        public void setFilters(Map<String, String> filters) { this.filters = filters; }
+        public MetricQueryRequest.FilterNode getFilterTree() { return filterTree; }
+        public void setFilterTree(MetricQueryRequest.FilterNode filterTree) { this.filterTree = filterTree; }
+    }
+
+    private String buildCacheKey(String modelCode, String userRole, String userRegion, String compiledSql) {
+        String raw = (modelCode == null ? "" : modelCode) + "|"
+                + (userRole == null ? "" : userRole) + "|"
+                + (userRegion == null ? "" : userRegion) + "|"
+                + compiledSql;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return "mq:" + HexFormat.of().formatHex(md.digest(raw.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return raw;
+        }
     }
 
     private String decodeHeader(String val) {

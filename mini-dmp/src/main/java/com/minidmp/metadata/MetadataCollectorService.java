@@ -350,7 +350,7 @@ public class MetadataCollectorService {
             duckDbQueryEngine.executeUpdate(ddl);
         }
 
-        String dbName = "ds_local_duckdb".equals(dsCode) ? "dmp_dw" : dsCode;
+        String dbName = resolveDefaultDbName(dsCode, body);
         Long tableId = upsertTableAsset(dsId, dbName, schema, tableName, layer);
         metaJdbc.update(
                 "UPDATE dmp_table_asset SET cn_name = ?, domain_code = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -360,6 +360,30 @@ public class MetadataCollectorService {
             scanDatasource(dsCode);
         }
         return metaJdbc.queryForMap("SELECT * FROM dmp_table_asset WHERE id = ?", tableId);
+    }
+
+    private String resolveDefaultDbName(String dsCode, Map<String, Object> body) {
+        if (body != null && body.get("dbName") != null) {
+            String explicit = String.valueOf(body.get("dbName")).trim();
+            if (!explicit.isBlank()) {
+                return explicit;
+            }
+        }
+        if ("ds_local_duckdb".equals(dsCode)) {
+            try {
+                List<Map<String, Object>> rows = duckDbQueryEngine.executeQuery("SELECT current_database() AS db_name");
+                if (!rows.isEmpty()) {
+                    String currentDb = str(rows.get(0), "db_name").trim();
+                    if (!currentDb.isBlank()) {
+                        return currentDb;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall back to default logical database name
+            }
+            return "dmp_dw";
+        }
+        return dsCode;
     }
 
     public Map<String, Object> updateTableAsset(Long tableId, Map<String, Object> body) {
@@ -395,6 +419,18 @@ public class MetadataCollectorService {
             metaJdbc.update(
                     "UPDATE dmp_table_asset SET layer = ?, last_sync_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                     layer, id);
+            return id;
+        }
+        // 与 fetchCatalogSnapshot/computeDiff 口径对齐：同一数据源下 (schema_name, table_name) 唯一，
+        // 若此前使用逻辑库名（如 dmp_dw）登记而实际 DuckDB catalog 名不同，则原地更新 db_name 避免重复插表。
+        List<Long> sameTable = metaJdbc.queryForList(
+                "SELECT id FROM dmp_table_asset WHERE datasource_id = ? AND LOWER(schema_name) = LOWER(?) AND LOWER(table_name) = LOWER(?) ORDER BY id ASC",
+                Long.class, dsId, schema, tableName);
+        if (!sameTable.isEmpty()) {
+            Long id = sameTable.get(0);
+            metaJdbc.update(
+                    "UPDATE dmp_table_asset SET db_name = ?, layer = ?, last_sync_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    dbName, layer, id);
             return id;
         }
         metaJdbc.update(

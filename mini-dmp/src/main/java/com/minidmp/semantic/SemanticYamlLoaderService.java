@@ -73,6 +73,8 @@ public class SemanticYamlLoaderService {
                 String domain = String.valueOf(meta.getOrDefault("domain", "trade"));
                 String owner = String.valueOf(meta.getOrDefault("owner", "data_team"));
                 String timeDim = String.valueOf(source.getOrDefault("default_time_dimension", "pay_date"));
+                Object rawFilter = source.containsKey("default_filter") ? source.get("default_filter") : meta.get("default_filter");
+                String defaultFilter = rawFilter == null ? "" : DataModelService.validateDefaultFilter(String.valueOf(rawFilter));
 
                 List<Map<String, Object>> joins = (List<Map<String, Object>>) doc.getOrDefault("joins", List.of());
                 List<Map<String, Object>> preAggs = (List<Map<String, Object>>) doc.getOrDefault("pre_aggregations", List.of());
@@ -84,13 +86,13 @@ public class SemanticYamlLoaderService {
                         "SELECT id FROM dmp_semantic_model WHERE model_code = ?", Long.class, modelCode);
                 if (!existingModels.isEmpty()) {
                     metaJdbc.update(
-                            "UPDATE dmp_semantic_model SET model_name = ?, domain_code = ?, time_column = ?, joins_cfg = ?, pre_aggs_cfg = ?, yaml_content = ?, owner = ?, updated_at = CURRENT_TIMESTAMP WHERE model_code = ?",
-                            modelName, domain, timeDim, joinsJson, preAggsJson, rawYaml, owner, modelCode);
+                            "UPDATE dmp_semantic_model SET model_name = ?, domain_code = ?, time_column = ?, joins_cfg = ?, pre_aggs_cfg = ?, default_filter = ?, yaml_content = ?, owner = ?, updated_at = CURRENT_TIMESTAMP WHERE model_code = ?",
+                            modelName, domain, timeDim, joinsJson, preAggsJson, defaultFilter, rawYaml, owner, modelCode);
                 } else {
                     Long primaryTableId = resolvePrimaryTableId(String.valueOf(source.getOrDefault("table", "")));
                     metaJdbc.update(
-                            "INSERT INTO dmp_semantic_model (model_code, model_name, domain_code, primary_table_id, time_column, joins_cfg, pre_aggs_cfg, yaml_content, status, owner) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', ?)",
-                            modelCode, modelName, domain, primaryTableId, timeDim, joinsJson, preAggsJson, rawYaml, owner);
+                            "INSERT INTO dmp_semantic_model (model_code, model_name, domain_code, primary_table_id, time_column, joins_cfg, pre_aggs_cfg, default_filter, yaml_content, status, owner) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?)",
+                            modelCode, modelName, domain, primaryTableId, timeDim, joinsJson, preAggsJson, defaultFilter, rawYaml, owner);
                 }
                 modelsLoaded++;
 
@@ -100,18 +102,19 @@ public class SemanticYamlLoaderService {
                     String dimName = String.valueOf(d.getOrDefault("name", dimCode));
                     String type = String.valueOf(d.getOrDefault("type", "STRING")).toUpperCase();
                     String expr = String.valueOf(d.get("expr"));
+                    String folder = d.get("folder") == null ? "" : String.valueOf(d.get("folder")).trim();
                     boolean isTime = "DATE".equals(type) || "TIME".equals(type) || "TIMESTAMP".equals(type);
 
                     List<Long> existingDims = metaJdbc.queryForList(
                             "SELECT id FROM dmp_dimension WHERE dim_code = ?", Long.class, dimCode);
                     if (!existingDims.isEmpty()) {
                         metaJdbc.update(
-                                "UPDATE dmp_dimension SET dim_name = ?, model_code = ?, sql_expr = ?, data_type = ?, is_time_dim = ? WHERE dim_code = ?",
-                                dimName, modelCode, expr, type, isTime, dimCode);
+                                "UPDATE dmp_dimension SET dim_name = ?, model_code = ?, sql_expr = ?, data_type = ?, is_time_dim = ?, folder = ? WHERE dim_code = ?",
+                                dimName, modelCode, expr, type, isTime, folder, dimCode);
                     } else {
                         metaJdbc.update(
-                                "INSERT INTO dmp_dimension (dim_code, dim_name, model_code, sql_expr, data_type, is_time_dim) VALUES (?, ?, ?, ?, ?, ?)",
-                                dimCode, dimName, modelCode, expr, type, isTime);
+                                "INSERT INTO dmp_dimension (dim_code, dim_name, model_code, sql_expr, data_type, is_time_dim, folder) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                dimCode, dimName, modelCode, expr, type, isTime, folder);
                     }
                     dimsLoaded++;
                 }
@@ -147,17 +150,18 @@ public class SemanticYamlLoaderService {
                         if (sqlCond != null) modSqls.add(sqlCond);
                     }
                     String modifiersJson = jsonMapper.writeValueAsString(modSqls);
+                    String dependsOnJson = jsonMapper.writeValueAsString(SemanticSqlCompiler.extractMetricReferences(formula));
 
                     List<Long> existingMetrics = metaJdbc.queryForList(
                             "SELECT id FROM dmp_metric_definition WHERE metric_code = ?", Long.class, metricCode);
                     if (!existingMetrics.isEmpty()) {
                         metaJdbc.update(
-                                "UPDATE dmp_metric_definition SET metric_name = ?, metric_type = ?, domain_code = ?, model_code = ?, agg_type = ?, formula_expr = ?, modifiers_cfg = ?, unit = ?, format_pattern = ?, biz_caliber = ?, updated_at = CURRENT_TIMESTAMP WHERE metric_code = ?",
-                                metricName, type, domain, modelCode, agg, formula, modifiersJson, unit, format, caliber, metricCode);
+                                "UPDATE dmp_metric_definition SET metric_name = ?, metric_type = ?, domain_code = ?, model_code = ?, agg_type = ?, formula_expr = ?, depends_on = ?, modifiers_cfg = ?, unit = ?, format_pattern = ?, biz_caliber = ?, updated_at = CURRENT_TIMESTAMP WHERE metric_code = ?",
+                                metricName, type, domain, modelCode, agg, formula, dependsOnJson, modifiersJson, unit, format, caliber, metricCode);
                     } else {
                         metaJdbc.update(
-                                "INSERT INTO dmp_metric_definition (metric_code, metric_name, metric_type, domain_code, model_code, agg_type, formula_expr, modifiers_cfg, unit, format_pattern, biz_caliber, tech_owner, biz_owner, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'data_team', 'biz_ops', 'published')",
-                                metricCode, metricName, type, domain, modelCode, agg, formula, modifiersJson, unit, format, caliber);
+                                "INSERT INTO dmp_metric_definition (metric_code, metric_name, metric_type, domain_code, model_code, agg_type, formula_expr, depends_on, modifiers_cfg, unit, format_pattern, biz_caliber, tech_owner, biz_owner, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'data_team', 'biz_ops', 'published')",
+                                metricCode, metricName, type, domain, modelCode, agg, formula, dependsOnJson, modifiersJson, unit, format, caliber);
                     }
                     metricsLoaded++;
                 }
@@ -192,6 +196,7 @@ public class SemanticYamlLoaderService {
             item.put("name", j.get("name"));
             item.put("table", j.get("table"));
             item.put("type", j.getOrDefault("type", "LEFT"));
+            item.put("cardinality", j.getOrDefault("cardinality", "N:1"));
             item.put("on", j.getOrDefault("sql_on", j.get("on")));
             out.add(item);
         }

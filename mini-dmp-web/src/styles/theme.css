@@ -1,77 +1,131 @@
-/* mini-dmp-web 双主题视觉系统（Modern 现代极简 & Business 经典商务 + Light/Dark） */
+/* mini-dmp-web 企业级视觉系统（Modern 现代极简 & Business 经典商务 + Light/Dark） */
 :root {
-  --dmp-bg: #f4f6fa;
+  /* 覆盖 Arco Design 默认刺眼蓝，升级为沉稳高质感企业钴蓝 */
+  --primary-1: 239, 246, 255;
+  --primary-2: 219, 234, 254;
+  --primary-3: 191, 219, 254;
+  --primary-4: 147, 197, 253;
+  --primary-5: 59, 130, 246;
+  --primary-6: 37, 99, 235;
+  --primary-7: 29, 78, 216;
+
+  --dmp-bg: #f5f6f8;
   --dmp-surface: #ffffff;
   --dmp-surface-subtle: #f8fafc;
-  --dmp-border: #eaedf3;
-  --dmp-text: #1d2129;
-  --dmp-text-secondary: #64748b;
+  --dmp-surface-hover: #f1f5f9;
+  --dmp-border: #e5e7eb;
+  --dmp-border-strong: #d1d5db;
+  --dmp-text: #0f172a;
+  --dmp-text-secondary: #475569;
   --dmp-text-muted: #94a3b8;
-  --dmp-accent: #165dff;
-  --dmp-accent-soft: rgba(22, 93, 255, 0.08);
-  --dmp-accent-2: #0fc6c2;
-  --dmp-radius: 14px;
-  --dmp-radius-sm: 8px;
-  --dmp-shadow: 0 2px 12px rgba(15, 23, 42, 0.04);
-  --dmp-shadow-hover: 0 8px 24px rgba(22, 93, 255, 0.08);
+  --dmp-accent: #2563eb;
+  --dmp-accent-hover: #1d4ed8;
+  --dmp-accent-soft: rgba(37, 99, 235, 0.08);
+  --dmp-accent-2: #0ea5e9;
+  --dmp-radius: 10px;
+  --dmp-radius-sm: 6px;
+  --dmp-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+  --dmp-shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.07), 0 2px 4px -2px rgba(15, 23, 42, 0.04);
+  --dmp-shadow-hover: 0 8px 20px -4px rgba(15, 23, 42, 0.09), 0 2px 6px -2px rgba(37, 99, 235, 0.06);
   --dmp-sider-bg: #ffffff;
   --dmp-code-bg: #0f172a;
   --dmp-code-text: #e2e8f0;
+  --dmp-seg-bg: #eef1f6;
 }
 
 /* 经典商务主题（Business） */
 :root[data-style='business'] {
-  --dmp-bg: #f0f2f5;
+  --primary-5: 47, 84, 235;
+  --primary-6: 30, 64, 175;
+  --primary-7: 29, 57, 156;
+
+  --dmp-bg: #f1f3f6;
   --dmp-surface: #ffffff;
   --dmp-surface-subtle: #f7f8fa;
   --dmp-border: #dfe3eb;
-  --dmp-accent: #1d39c4;
-  --dmp-accent-soft: rgba(29, 57, 196, 0.08);
-  --dmp-accent-2: #2f54eb;
+  --dmp-border-strong: #cbd2df;
+  --dmp-accent: #1e40af;
+  --dmp-accent-hover: #1e3a8a;
+  --dmp-accent-soft: rgba(30, 64, 175, 0.08);
+  --dmp-accent-2: #2563eb;
   --dmp-radius: 6px;
   --dmp-radius-sm: 4px;
-  --dmp-shadow: 0 1px 3px rgba(0, 21, 41, 0.06);
-  --dmp-shadow-hover: 0 4px 12px rgba(0, 21, 41, 0.1);
-  --dmp-sider-bg: #001529;
+  --dmp-shadow: 0 1px 2px rgba(0, 21, 41, 0.05);
+  --dmp-shadow-hover: 0 4px 12px rgba(0, 21, 41, 0.09);
+  --dmp-sider-bg: #0b1628;
+  --dmp-seg-bg: #e7ebf2;
 }
 
 /* 深色模式 */
 body[arco-theme='dark'] {
-  --dmp-bg: #111318;
-  --dmp-surface: #181b22;
-  --dmp-surface-subtle: #1f232c;
-  --dmp-border: #282d38;
+  --primary-5: 96, 165, 250;
+  --primary-6: 59, 130, 246;
+  --primary-7: 37, 99, 235;
+
+  --dmp-bg: #0d1017;
+  --dmp-surface: #151922;
+  --dmp-surface-subtle: #1b202c;
+  --dmp-surface-hover: #222836;
+  --dmp-border: #262c3a;
+  --dmp-border-strong: #353d50;
   --dmp-text: #f1f5f9;
   --dmp-text-secondary: #94a3b8;
   --dmp-text-muted: #64748b;
-  --dmp-accent-soft: rgba(22, 93, 255, 0.18);
-  --dmp-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
-  --dmp-shadow-hover: 0 8px 24px rgba(0, 0, 0, 0.45);
-  --dmp-sider-bg: #14171d;
-  --dmp-code-bg: #0b0e14;
+  --dmp-accent: #3b82f6;
+  --dmp-accent-hover: #60a5fa;
+  --dmp-accent-soft: rgba(59, 130, 246, 0.16);
+  --dmp-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --dmp-shadow-md: 0 8px 20px rgba(0, 0, 0, 0.4);
+  --dmp-shadow-hover: 0 10px 24px rgba(0, 0, 0, 0.45);
+  --dmp-sider-bg: #11151e;
+  --dmp-code-bg: #090c12;
+  --dmp-seg-bg: #1c2230;
 }
 
 * {
   box-sizing: border-box;
 }
 
-html, body, #app {
+html,
+body,
+#app {
   margin: 0;
   padding: 0;
   height: 100%;
   background: var(--dmp-bg);
   color: var(--dmp-text);
-  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Inter', 'Segoe UI', Roboto, sans-serif;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', Roboto, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-.dmp-card {
+/* 细腻自定义滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.38);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.58);
+}
+
+/* ==================== 通用卡片与排版 ==================== */
+.dmp-card,
+.panel-card {
   background: var(--dmp-surface);
   border: 1px solid var(--dmp-border);
   border-radius: var(--dmp-radius);
   box-shadow: var(--dmp-shadow);
-  padding: 20px 22px;
-  transition: box-shadow 0.2s ease, transform 0.2s ease;
+  padding: 16px 18px;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
 .dmp-kpi-card {
@@ -79,61 +133,64 @@ html, body, #app {
   border: 1px solid var(--dmp-border);
   border-radius: var(--dmp-radius);
   box-shadow: var(--dmp-shadow);
-  padding: 18px 20px;
+  padding: 16px 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  transition: all 0.2s ease;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
 
 .dmp-kpi-card:hover {
+  border-color: var(--dmp-border-strong);
   box-shadow: var(--dmp-shadow-hover);
-  transform: translateY(-2px);
+  transform: translateY(-1px);
 }
 
 .dmp-kpi-label {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--dmp-text-secondary);
-  margin-bottom: 6px;
+  margin-bottom: 5px;
 }
 
 .dmp-kpi-value {
-  font-size: 28px;
+  font-size: 26px;
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: -0.5px;
+  font-variant-numeric: tabular-nums;
   color: var(--dmp-text);
 }
 
 .dmp-kpi-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 20px;
+  font-size: 19px;
 }
 
 .dmp-page-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
 
 .dmp-page-title {
   margin: 0;
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 600;
+  letter-spacing: -0.2px;
   color: var(--dmp-text);
 }
 
 .dmp-section-title {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--dmp-text);
-  margin: 0 0 14px 0;
+  margin: 0 0 12px 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -143,35 +200,302 @@ html, body, #app {
   background: var(--dmp-code-bg);
   color: var(--dmp-code-text);
   border-radius: var(--dmp-radius-sm);
-  padding: 14px 16px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  padding: 12px 14px;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12.5px;
   line-height: 1.65;
   white-space: pre-wrap;
   word-break: break-all;
 }
 
-/* 美化 Arco 表格圆角与表头 */
+/* ==================== 按钮系统（告别 Arco 灰底原型感） ==================== */
+.arco-btn {
+  border-radius: var(--dmp-radius-sm) !important;
+  font-weight: 500 !important;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease !important;
+}
+
+.arco-btn:active:not(.arco-btn-disabled) {
+  transform: translateY(0.5px);
+}
+
+/* 默认次按钮：纯白底 + 细腻描边 + 微投影 */
+.arco-btn-secondary:not(.arco-btn-status-danger):not(.arco-btn-status-warning):not(.arco-btn-status-success) {
+  background-color: var(--dmp-surface) !important;
+  border: 1px solid var(--dmp-border-strong) !important;
+  color: var(--dmp-text) !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
+}
+
+.arco-btn-secondary:not(.arco-btn-status-danger):not(.arco-btn-status-warning):not(.arco-btn-status-success):hover:not(.arco-btn-disabled) {
+  background-color: var(--dmp-surface-subtle) !important;
+  border-color: #94a3b8 !important;
+  color: var(--dmp-text) !important;
+}
+
+body[arco-theme='dark'] .arco-btn-secondary:not(.arco-btn-status-danger):not(.arco-btn-status-warning):not(.arco-btn-status-success) {
+  background-color: #1c2230 !important;
+  border-color: #323a4d !important;
+  color: #e2e8f0 !important;
+  box-shadow: none !important;
+}
+
+body[arco-theme='dark'] .arco-btn-secondary:not(.arco-btn-status-danger):not(.arco-btn-status-warning):not(.arco-btn-status-success):hover:not(.arco-btn-disabled) {
+  background-color: #242b3c !important;
+  border-color: #475569 !important;
+}
+
+/* 主按钮：沉稳钴蓝 + 顶部高光质感 */
+.arco-btn-primary:not(.arco-btn-status-danger):not(.arco-btn-status-warning):not(.arco-btn-status-success) {
+  background-color: var(--dmp-accent) !important;
+  border-color: var(--dmp-accent) !important;
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+}
+
+.arco-btn-primary:not(.arco-btn-status-danger):not(.arco-btn-status-warning):not(.arco-btn-status-success):hover:not(.arco-btn-disabled) {
+  background-color: var(--dmp-accent-hover) !important;
+  border-color: var(--dmp-accent-hover) !important;
+  box-shadow: 0 3px 8px rgba(37, 99, 235, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+}
+
+/* 文本按钮 */
+.arco-btn-text:not(.arco-btn-status-danger):not(.arco-btn-status-warning):not(.arco-btn-status-success) {
+  color: var(--dmp-accent) !important;
+}
+.arco-btn-text:hover:not(.arco-btn-disabled) {
+  background-color: var(--dmp-accent-soft) !important;
+}
+
+/* ==================== 分段控制器（Radio Button Group） ==================== */
+.arco-radio-group-button {
+  background-color: var(--dmp-seg-bg) !important;
+  padding: 2px !important;
+  border-radius: 7px !important;
+  border: 1px solid rgba(15, 23, 42, 0.04);
+}
+
+.arco-radio-button {
+  border-radius: 5px !important;
+  color: var(--dmp-text-secondary) !important;
+  font-weight: 500 !important;
+  transition: all 0.16s ease !important;
+}
+
+.arco-radio-button::before {
+  display: none !important;
+}
+
+.arco-radio-button.arco-radio-checked {
+  background-color: var(--dmp-surface) !important;
+  color: var(--dmp-text) !important;
+  font-weight: 600 !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.09), 0 1px 1px rgba(15, 23, 42, 0.04) !important;
+}
+
+body[arco-theme='dark'] .arco-radio-button.arco-radio-checked {
+  background-color: #283044 !important;
+  color: #f8fafc !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35) !important;
+}
+
+/* ==================== 页签 Tabs 质感升级 ==================== */
+.arco-tabs-nav-type-rounded .arco-tabs-tab {
+  border-radius: 7px !important;
+  font-weight: 500 !important;
+  color: var(--dmp-text-secondary) !important;
+  transition: all 0.15s ease !important;
+}
+
+.arco-tabs-nav-type-rounded .arco-tabs-tab:hover {
+  color: var(--dmp-text) !important;
+  background-color: rgba(15, 23, 42, 0.04) !important;
+}
+
+.arco-tabs-nav-type-rounded .arco-tabs-tab-active,
+.arco-tabs-nav-type-rounded .arco-tabs-tab-active:hover {
+  background-color: var(--dmp-accent-soft) !important;
+  color: var(--dmp-accent) !important;
+  font-weight: 600 !important;
+}
+
+.arco-tabs-nav-type-line .arco-tabs-tab {
+  font-weight: 500 !important;
+}
+
+.arco-tabs-nav-type-line .arco-tabs-tab-active {
+  font-weight: 600 !important;
+  color: var(--dmp-accent) !important;
+}
+
+.arco-tabs-nav-ink {
+  background-color: var(--dmp-accent) !important;
+  border-radius: 999px !important;
+}
+
+/* ==================== 数据表格（专业 BI 终端级排版） ==================== */
+.arco-table {
+  font-variant-numeric: tabular-nums;
+}
+
 .arco-table-container {
-  border-radius: var(--dmp-radius-sm);
+  border-radius: var(--dmp-radius-sm) !important;
+  border-color: var(--dmp-border) !important;
   overflow: hidden;
 }
 
 .arco-table-th {
   background-color: var(--dmp-surface-subtle) !important;
+  color: var(--dmp-text-secondary) !important;
+  font-size: 12px !important;
   font-weight: 600 !important;
+  letter-spacing: 0.1px;
+  border-bottom-color: var(--dmp-border) !important;
 }
 
-/* 统一升级表单输入控件质感：纯白底 + 细腻边框 + 聚焦蓝光（告别默认灰底原型感） */
+.arco-table-td {
+  border-bottom-color: rgba(226, 232, 240, 0.72) !important;
+  color: var(--dmp-text);
+  font-size: 13px;
+}
+
+body[arco-theme='dark'] .arco-table-td {
+  border-bottom-color: rgba(38, 44, 58, 0.85) !important;
+}
+
+.arco-table-tr:hover .arco-table-td {
+  background-color: rgba(37, 99, 235, 0.032) !important;
+}
+
+body[arco-theme='dark'] .arco-table-tr:hover .arco-table-td {
+  background-color: rgba(59, 130, 246, 0.07) !important;
+}
+
+/* ==================== 标签 Tag 克制化（收拢彩虹色 -> 中性灰 + 品牌蓝 + 柔和语义红黄绿） ==================== */
+.arco-tag {
+  border-radius: 5px !important;
+  font-weight: 500 !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 默认与装饰分类标签统一为沉稳中性灰，彻底消除页面花哨感 */
+.arco-tag:not(.arco-tag-custom-color),
+.arco-tag-purple,
+.arco-tag-magenta,
+.arco-tag-pinkpurple,
+.arco-tag-cyan,
+.arco-tag-gold,
+.arco-tag-lime,
+.arco-tag-gray {
+  background-color: #f3f4f6 !important;
+  color: #475569 !important;
+  border-color: #e5e7eb !important;
+}
+
+/* 品牌蓝色系标签统一为低饱和钴蓝 */
+.arco-tag-arcoblue,
+.arco-tag-blue {
+  background-color: rgba(37, 99, 235, 0.06) !important;
+  color: #2563eb !important;
+  border-color: rgba(37, 99, 235, 0.16) !important;
+}
+
+/* 仅保留 3 种柔和语义状态色（健康/成功、告警/待处理、异常/失败） */
+.arco-tag-green {
+  background-color: #f0fdf4 !important;
+  color: #15803d !important;
+  border-color: #dcfce7 !important;
+}
+
+.arco-tag-orange,
+.arco-tag-orangered {
+  background-color: #fffbeb !important;
+  color: #b45309 !important;
+  border-color: #fef3c7 !important;
+}
+
+.arco-tag-red {
+  background-color: #fef2f2 !important;
+  color: #b91c1c !important;
+  border-color: #fee2e2 !important;
+}
+
+body[arco-theme='dark'] .arco-tag:not(.arco-tag-custom-color),
+body[arco-theme='dark'] .arco-tag-purple,
+body[arco-theme='dark'] .arco-tag-magenta,
+body[arco-theme='dark'] .arco-tag-pinkpurple,
+body[arco-theme='dark'] .arco-tag-cyan,
+body[arco-theme='dark'] .arco-tag-gold,
+body[arco-theme='dark'] .arco-tag-lime,
+body[arco-theme='dark'] .arco-tag-gray {
+  background-color: #1e2432 !important;
+  color: #cbd5e1 !important;
+  border-color: #2e3648 !important;
+}
+
+body[arco-theme='dark'] .arco-tag-arcoblue,
+body[arco-theme='dark'] .arco-tag-blue {
+  background-color: rgba(59, 130, 246, 0.14) !important;
+  color: #93c5fd !important;
+  border-color: rgba(59, 130, 246, 0.28) !important;
+}
+
+body[arco-theme='dark'] .arco-tag-green {
+  background-color: rgba(16, 185, 129, 0.12) !important;
+  color: #6ee7b7 !important;
+  border-color: rgba(16, 185, 129, 0.24) !important;
+}
+
+body[arco-theme='dark'] .arco-tag-orange,
+body[arco-theme='dark'] .arco-tag-orangered {
+  background-color: rgba(245, 158, 11, 0.12) !important;
+  color: #fcd34d !important;
+  border-color: rgba(245, 158, 11, 0.24) !important;
+}
+
+body[arco-theme='dark'] .arco-tag-red {
+  background-color: rgba(239, 68, 68, 0.12) !important;
+  color: #fca5a5 !important;
+  border-color: rgba(239, 68, 68, 0.24) !important;
+}
+
+/* 提示条 Alert 降饱和，保持页面干净 */
+.arco-alert {
+  border-radius: var(--dmp-radius-sm) !important;
+  border: 1px solid var(--dmp-border) !important;
+}
+.arco-alert-info {
+  background-color: var(--dmp-surface-subtle) !important;
+}
+.arco-alert-warning {
+  background-color: #fffbeb !important;
+  border-color: #fef3c7 !important;
+}
+.arco-alert-success {
+  background-color: #f0fdf4 !important;
+  border-color: #dcfce7 !important;
+}
+.arco-alert-error {
+  background-color: #fef2f2 !important;
+  border-color: #fee2e2 !important;
+}
+body[arco-theme='dark'] .arco-alert-info,
+body[arco-theme='dark'] .arco-alert-warning,
+body[arco-theme='dark'] .arco-alert-success,
+body[arco-theme='dark'] .arco-alert-error {
+  background-color: var(--dmp-surface-subtle) !important;
+  border-color: var(--dmp-border) !important;
+}
+
+/* ==================== 表单输入控件 ==================== */
 .arco-input-wrapper,
 .arco-select-view-single,
 .arco-select-view-multiple,
 .arco-textarea-wrapper,
 .arco-picker {
   background-color: var(--dmp-surface) !important;
-  border: 1px solid #d8dee9 !important;
-  border-radius: 7px !important;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease !important;
+  border: 1px solid var(--dmp-border-strong) !important;
+  border-radius: var(--dmp-radius-sm) !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease !important;
 }
 
 .arco-input-wrapper:hover,
@@ -179,7 +503,7 @@ html, body, #app {
 .arco-select-view-multiple:hover,
 .arco-textarea-wrapper:hover,
 .arco-picker:hover {
-  border-color: #94bfff !important;
+  border-color: #93c5fd !important;
   background-color: var(--dmp-surface) !important;
 }
 
@@ -189,7 +513,7 @@ html, body, #app {
 .arco-textarea-wrapper.arco-textarea-focus,
 .arco-picker.arco-picker-focused {
   border-color: var(--dmp-accent) !important;
-  box-shadow: 0 0 0 2.5px rgba(22, 93, 255, 0.12) !important;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12) !important;
   background-color: var(--dmp-surface) !important;
 }
 
@@ -205,16 +529,40 @@ body[arco-theme='dark'] .arco-select-view-single,
 body[arco-theme='dark'] .arco-select-view-multiple,
 body[arco-theme='dark'] .arco-textarea-wrapper,
 body[arco-theme='dark'] .arco-picker {
-  background-color: #14171f !important;
-  border-color: #303646 !important;
+  background-color: #121620 !important;
+  border-color: #2e3648 !important;
+}
+
+/* ==================== 弹窗、抽屉与下拉菜单浮层 ==================== */
+.arco-dropdown,
+.arco-select-dropdown,
+.arco-popover-popup-content {
+  border-radius: 8px !important;
+  border: 1px solid var(--dmp-border) !important;
+  box-shadow: 0 10px 28px -6px rgba(15, 23, 42, 0.14), 0 4px 10px -4px rgba(15, 23, 42, 0.06) !important;
+}
+
+.arco-dropdown-option {
+  border-radius: 5px !important;
+  margin: 1px 4px !important;
+  font-size: 13px !important;
 }
 
 .arco-modal {
-  border-radius: 14px !important;
+  border-radius: 12px !important;
   overflow: hidden;
+  box-shadow: 0 20px 44px -10px rgba(15, 23, 42, 0.22) !important;
 }
 
 .arco-modal-header {
   border-bottom: 1px solid var(--dmp-border) !important;
   padding: 14px 20px !important;
+}
+
+.arco-drawer {
+  box-shadow: -8px 0 32px rgba(15, 23, 42, 0.12) !important;
+}
+
+.arco-drawer-header {
+  border-bottom: 1px solid var(--dmp-border) !important;
 }

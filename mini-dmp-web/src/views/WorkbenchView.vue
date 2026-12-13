@@ -3,48 +3,9 @@
     <a-tab-pane key="job" title="作业编排（Job DAG）">
   <!-- 一级视图：工作流管理列表（默认入口） -->
   <div v-if="viewMode === 'list'" class="wb-list-page">
-    <a-row :gutter="16">
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">工作流总数</div>
-            <div class="dmp-kpi-value">{{ workflows.length }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(22, 93, 255, 0.1); color: #165dff"><icon-branch /></div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">已开启定时调度</div>
-            <div class="dmp-kpi-value">{{ workflows.filter((w) => w.cron_expression).length }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(0, 180, 42, 0.1); color: #00b42a"><icon-schedule /></div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">累计编排节点</div>
-            <div class="dmp-kpi-value">{{ totalNodesCount }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(114, 46, 209, 0.1); color: #722ed1"><icon-apps /></div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">可复用集成任务</div>
-            <div class="dmp-kpi-value">{{ syncTasks.length }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(15, 198, 194, 0.12); color: #0fc6c2"><icon-swap /></div>
-        </div>
-      </a-col>
-    </a-row>
-
     <div class="dmp-card">
-      <div class="dmp-page-header" style="margin-bottom: 14px">
-        <a-space>
+      <div class="dmp-page-header" style="margin-bottom: 14px; flex-wrap: wrap; gap: 10px">
+        <a-space wrap size="small">
           <a-input-search
             v-model="searchKeyword"
             size="small"
@@ -53,6 +14,12 @@
             allow-clear
           />
           <a-button size="small" @click="loadAll">刷新</a-button>
+          <a-space size="mini">
+            <a-tag size="small" bordered>工作流 {{ workflows.length }}</a-tag>
+            <a-tag size="small" color="green" bordered>定时调度 {{ workflows.filter((w) => w.cron_expression).length }}</a-tag>
+            <a-tag size="small" color="purple" bordered>节点 {{ totalNodesCount }}</a-tag>
+            <a-tag size="small" color="cyan" bordered>集成任务 {{ syncTasks.length }}</a-tag>
+          </a-space>
         </a-space>
         <a-button type="primary" size="small" @click="openNewModal">
           <template #icon><icon-plus /></template>

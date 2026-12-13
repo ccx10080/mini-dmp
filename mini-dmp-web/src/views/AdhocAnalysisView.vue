@@ -1,7 +1,88 @@
 <template>
   <div class="adhoc-page">
-    <!-- 精简顶部主控栏 -->
-    <div class="dmp-card adhoc-top-bar">
+    <!-- 模式 A：已发布只读查询报表顶部栏（极简消费态，隐藏建模与调试工具） -->
+    <div v-if="isReadOnlyReport" class="dmp-card report-viewer-header">
+      <div class="rv-title-area">
+        <div class="rv-title-row">
+          <span class="rv-title">{{ reportMeta.name || '查询报表' }}</span>
+          <a-tag size="small" color="green" bordered>已发布只读报表</a-tag>
+          <a-tag size="small" color="arcoblue" bordered>按当前登录权限自动隔离 (RLS/CLS)</a-tag>
+        </div>
+        <div v-if="reportMeta.description" class="rv-desc">{{ reportMeta.description }}</div>
+      </div>
+      <a-space size="small" wrap>
+        <a-button size="small" @click="forkPublishedReport">另存为我的分析副本</a-button>
+        <a-button
+          v-if="publishOptions.allowExport"
+          size="small"
+          type="outline"
+          :loading="exportingStream"
+          @click="exportStreamCsv"
+        >
+          导出 CSV
+        </a-button>
+        <a-button type="primary" size="small" :loading="loading" @click="runOlapQuery">
+          <template #icon><icon-play-arrow /></template>
+          刷新数据
+        </a-button>
+      </a-space>
+    </div>
+
+    <!-- 模式 A：已发布报表暴露的业务筛选栏 -->
+    <div v-if="isReadOnlyReport" class="dmp-card report-viewer-filters">
+      <a-space wrap size="small">
+        <span class="ctrl-item">
+          <span class="ctrl-label">日期范围</span>
+          <a-range-picker
+            v-model="viewerDateRange"
+            size="small"
+            allow-clear
+            style="width: 230px"
+            value-format="YYYY-MM-DD"
+            :placeholder="['开始日期', '结束日期']"
+          />
+          <a-dropdown trigger="click">
+            <a-button size="small">{{ viewerDatePresetLabel || '快捷时间 ▾' }}</a-button>
+            <template #content>
+              <a-doption @click="applyDatePreset('LAST_7D')">近 7 天</a-doption>
+              <a-doption @click="applyDatePreset('LAST_30D')">近 30 天</a-doption>
+              <a-doption @click="applyDatePreset('MTD')">本月至今</a-doption>
+              <a-doption @click="applyDatePreset('QTD')">本季至今</a-doption>
+              <a-doption @click="applyDatePreset('YTD')">本年至今</a-doption>
+              <a-doption @click="applyDatePreset('nov')">2026 年 11 月</a-doption>
+              <a-doption @click="applyDatePreset('all')">不限时间</a-doption>
+            </template>
+          </a-dropdown>
+        </span>
+
+        <span
+          v-for="dimCode in publishOptions.exposedFilters"
+          :key="'vf_' + dimCode"
+          class="ctrl-item"
+        >
+          <span class="ctrl-label">{{ dimNameMap[dimCode] || dimCode }}</span>
+          <a-select
+            :model-value="getViewerFilterValues(dimCode)"
+            size="small"
+            multiple
+            allow-clear
+            allow-search
+            :filter-option="false"
+            :max-tag-count="2"
+            style="min-width: 148px; max-width: 240px"
+            :placeholder="`全部${dimNameMap[dimCode] || dimCode}`"
+            @focus="ensureDimCandidates(dimCode)"
+            @search="(kw: string) => onDimCandidateSearch(dimCode, kw)"
+            @update:model-value="(vals: any) => setViewerFilterValues(dimCode, vals as string[])"
+          >
+            <a-option v-for="v in (dimCandidates[dimCode] || [])" :key="v" :value="v">{{ v }}</a-option>
+          </a-select>
+        </span>
+      </a-space>
+    </div>
+
+    <!-- 模式 B：编辑态顶部主控栏（3 层瘦身，按钮数量减半） -->
+    <div v-else class="dmp-card adhoc-top-bar">
       <a-space size="small" wrap>
         <a-radio-group v-model="mode" type="button" size="small">
           <a-radio value="olap">多维分析</a-radio>
@@ -14,42 +95,42 @@
           <a-button size="small" :type="shelfCollapsed ? 'primary' : 'secondary'" @click="shelfCollapsed = !shelfCollapsed">
             {{ shelfCollapsed ? '展开配置' : '收起配置' }}
           </a-button>
+          <a-button-group size="small">
+            <a-tooltip content="撤销上一步配置 (Cmd/Ctrl + Z)">
+              <a-button :disabled="undoStack.length <= 1" @click="undoOlap">↶</a-button>
+            </a-tooltip>
+            <a-tooltip content="重做 (Cmd/Ctrl + Shift + Z)">
+              <a-button :disabled="!redoStack.length" @click="redoOlap">↷</a-button>
+            </a-tooltip>
+          </a-button-group>
+          <a-tag v-if="forkNotice" size="small" color="arcoblue" bordered closable @close="forkNotice = ''">
+            {{ forkNotice }}
+          </a-tag>
         </template>
       </a-space>
 
       <a-space v-if="mode === 'olap'" size="small" wrap>
-        <span class="ctrl-item">
-          <span class="ctrl-label">权限</span>
-          <a-select v-model="simRole" size="small" allow-clear placeholder="管理员(全部)" style="width: 126px">
-            <a-option value="regional_manager">大区经理(RLS)</a-option>
-            <a-option value="guest">访客(CLS脱敏)</a-option>
-          </a-select>
-        </span>
-        <a-select
-          v-if="simRole === 'regional_manager'"
-          v-model="simRegion"
-          size="small"
-          allow-create
-          style="width: 96px"
-          placeholder="大区"
-        >
-          <a-option value="华东区">华东区</a-option>
-          <a-option value="华北区">华北区</a-option>
-          <a-option value="华南区">华南区</a-option>
-          <a-option value="西南区">西南区</a-option>
-        </a-select>
-        <a-button size="small" status="success" @click="openSaveAppModal">保存应用</a-button>
         <a-dropdown trigger="click">
-          <a-button size="small">更多 ▾</a-button>
+          <a-button size="small" status="success">分享 / 发布 ▾</a-button>
           <template #content>
-            <a-doption @click="swapRowsAndCols" :disabled="!olap.rowDims.length && !olap.colDims.length">行列转置</a-doption>
-            <a-doption @click="exportStreamCsv">流式导出 CSV</a-doption>
-            <a-doption @click="shareAnalysisLink">复制分享链接</a-doption>
-            <a-doption @click="autoQuery = !autoQuery">{{ autoQuery ? '关闭自动查询' : '开启自动查询' }}</a-doption>
-            <a-doption @click="olap.useCache = !olap.useCache">{{ olap.useCache ? '关闭查询缓存' : '开启查询缓存' }}</a-doption>
-            <a-doption @click="resetOlap">重置当前分析</a-doption>
+            <a-doption @click="shareForkLink">
+              复制编辑态副本链接（独立 Fork，互不影响）
+            </a-doption>
+            <a-doption @click="openPublishModal">
+              发布为只读查询报表（唯一版本 · 权限隔离）
+            </a-doption>
           </template>
         </a-dropdown>
+
+        <a-button size="small" @click="openSaveAppModal">保存草稿</a-button>
+
+        <a-badge :count="(simRole ? 1 : 0) + (queryMeta?.warnings?.length ? 1 : 0)" dot>
+          <a-button size="small" @click="debugDrawerVisible = true">调试与治理</a-button>
+        </a-badge>
+
+        <a-button v-if="loading" size="small" status="danger" @click="cancelActiveQuery">
+          中止
+        </a-button>
         <a-button type="primary" size="small" :loading="loading" @click="runOlapQuery">
           <template #icon><icon-play-arrow /></template>
           执行分析
@@ -57,8 +138,8 @@
       </a-space>
       <a-space v-else size="small">
         <a-tag size="small" bordered>Cmd/Ctrl + Enter</a-tag>
-        <a-button size="small" :disabled="!sqlRows.length" @click="exportSqlCsv">导出 CSV</a-button>
-        <a-button type="primary" size="small" :loading="sqlLoading" @click="runAdhocSql">
+        <a-button size="small" :disabled="!sqlPanelState.hasRows" @click="sqlPanelRef?.exportSqlCsv()">导出 CSV</a-button>
+        <a-button type="primary" size="small" :loading="sqlPanelState.loading" @click="sqlPanelRef?.runAdhocSql()">
           <template #icon><icon-play-arrow /></template>
           执行只读 SQL
         </a-button>
@@ -67,8 +148,8 @@
 
     <!-- 模式一：多维分析 OLAP 工作台 -->
     <div v-if="mode === 'olap'" class="olap-layout">
-      <!-- 左侧：语义模型字段树（支持原生拖拽） -->
-      <div v-show="!sidebarCollapsed" class="dmp-card olap-sidebar">
+      <!-- 左侧：语义模型字段树（只读报表模式下隐藏） -->
+      <div v-show="!isReadOnlyReport && !sidebarCollapsed" class="dmp-card olap-sidebar">
         <div class="sidebar-section-label">数据模型</div>
         <a-select
           v-model="olap.modelCode"
@@ -82,60 +163,119 @@
           </a-option>
         </a-select>
 
-        <div class="drag-hint">提示：可直接拖拽字段到右侧配置架</div>
+        <a-input
+          v-model="fieldSearchKeyword"
+          size="small"
+          allow-clear
+          placeholder="搜索维度 / 指标..."
+          style="margin-bottom: 10px"
+        />
+        <div class="drag-hint">悬停维度快捷点选，或直接拖拽到右侧配置架</div>
 
         <div class="sidebar-section-label">
           <span>维度字段</span>
-          <span class="sidebar-count">{{ currentDimensions.length }}</span>
+          <span class="sidebar-count">{{ filteredDimensions.length }}</span>
         </div>
         <div class="field-list">
-          <div
-            v-for="dim in currentDimensions"
-            :key="dim.dim_code"
-            class="field-item draggable"
-            :class="{ active: olap.rowDims.includes(dim.dim_code) || olap.colDims.includes(dim.dim_code) }"
-            draggable="true"
-            @dragstart="onDragStart($event, 'dim', dim.dim_code, 'sidebar')"
-          >
-            <div class="field-item-main" :title="dim.description || dim.dim_code">
-              <span class="field-badge dim">{{ dim.is_time_dim ? '时' : '维' }}</span>
-              <span class="field-name">{{ dim.dim_name || dim.dim_code }}</span>
+          <template v-if="groupedDimensions.hasFolders">
+            <div v-for="grp in groupedDimensions.groups" :key="grp.folder" class="dim-folder-group">
+              <button
+                type="button"
+                class="dim-folder-header"
+                @click="toggleDimFolder(grp.folder)"
+              >
+                <span class="dim-folder-caret">{{ collapsedDimFolders[grp.folder] ? '▸' : '▾' }}</span>
+                <span class="dim-folder-name">{{ grp.folder }}</span>
+                <span class="dim-folder-count">{{ grp.dims.length }}</span>
+              </button>
+              <div v-show="!collapsedDimFolders[grp.folder]" class="dim-folder-items">
+                <div
+                  v-for="dim in grp.dims"
+                  :key="dim.dim_code"
+                  class="field-item draggable"
+                  :class="{ active: olap.rowDims.includes(dim.dim_code) || olap.colDims.includes(dim.dim_code) }"
+                  draggable="true"
+                  @dragstart="onDragStart($event, 'dim', dim.dim_code, 'sidebar')"
+                >
+                  <div class="field-item-main" :title="dim.description || dim.dim_code">
+                    <span class="field-badge dim">{{ dim.is_time_dim ? '时' : '维' }}</span>
+                    <span class="field-name">{{ dim.dim_name || dim.dim_code }}</span>
+                  </div>
+                  <div class="field-actions">
+                    <button
+                      type="button"
+                      class="mini-chip-btn"
+                      :class="{ on: olap.rowDims.includes(dim.dim_code) }"
+                      title="加入/移除行维度"
+                      @click="toggleRowDim(dim.dim_code)"
+                    >行</button>
+                    <button
+                      type="button"
+                      class="mini-chip-btn col-btn"
+                      :class="{ on: olap.colDims.includes(dim.dim_code) }"
+                      title="加入/移除透视列维度"
+                      @click="toggleColDim(dim.dim_code)"
+                    >列</button>
+                    <button
+                      type="button"
+                      class="mini-chip-btn filter-btn"
+                      title="添加到筛选条件"
+                      @click="addFilterForDim(dim.dim_code)"
+                    >筛</button>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div class="field-actions">
-              <button
-                type="button"
-                class="mini-chip-btn"
-                :class="{ on: olap.rowDims.includes(dim.dim_code) }"
-                title="加入/移除行维度"
-                @click="toggleRowDim(dim.dim_code)"
-              >行</button>
-              <button
-                type="button"
-                class="mini-chip-btn col-btn"
-                :class="{ on: olap.colDims.includes(dim.dim_code) }"
-                title="加入/移除透视列维度"
-                @click="toggleColDim(dim.dim_code)"
-              >列</button>
-              <button
-                type="button"
-                class="mini-chip-btn filter-btn"
-                title="添加到筛选条件"
-                @click="addFilterForDim(dim.dim_code)"
-              >筛</button>
+          </template>
+          <template v-else>
+            <div
+              v-for="dim in filteredDimensions"
+              :key="dim.dim_code"
+              class="field-item draggable"
+              :class="{ active: olap.rowDims.includes(dim.dim_code) || olap.colDims.includes(dim.dim_code) }"
+              draggable="true"
+              @dragstart="onDragStart($event, 'dim', dim.dim_code, 'sidebar')"
+            >
+              <div class="field-item-main" :title="dim.description || dim.dim_code">
+                <span class="field-badge dim">{{ dim.is_time_dim ? '时' : '维' }}</span>
+                <span class="field-name">{{ dim.dim_name || dim.dim_code }}</span>
+              </div>
+              <div class="field-actions">
+                <button
+                  type="button"
+                  class="mini-chip-btn"
+                  :class="{ on: olap.rowDims.includes(dim.dim_code) }"
+                  title="加入/移除行维度"
+                  @click="toggleRowDim(dim.dim_code)"
+                >行</button>
+                <button
+                  type="button"
+                  class="mini-chip-btn col-btn"
+                  :class="{ on: olap.colDims.includes(dim.dim_code) }"
+                  title="加入/移除透视列维度"
+                  @click="toggleColDim(dim.dim_code)"
+                >列</button>
+                <button
+                  type="button"
+                  class="mini-chip-btn filter-btn"
+                  title="添加到筛选条件"
+                  @click="addFilterForDim(dim.dim_code)"
+                >筛</button>
+              </div>
             </div>
-          </div>
-          <a-empty v-if="!currentDimensions.length" description="暂无维度" />
+          </template>
+          <a-empty v-if="!filteredDimensions.length" description="无匹配维度" />
         </div>
 
         <a-divider style="margin: 12px 0" />
 
         <div class="sidebar-section-label">
           <span>度量指标</span>
-          <span class="sidebar-count">{{ currentMetrics.length }}</span>
+          <span class="sidebar-count">{{ filteredMetrics.length }}</span>
         </div>
         <div class="field-list">
           <a-tooltip
-            v-for="mt in currentMetrics"
+            v-for="mt in filteredMetrics"
             :key="mt.metric_code"
             position="right"
             :content="`${mt.biz_caliber || mt.metric_name}${mt.unit ? ' · 单位：' + mt.unit : ''}`"
@@ -154,876 +294,666 @@
               <span class="metric-unit">{{ mt.unit || '' }}</span>
             </div>
           </a-tooltip>
-          <a-empty v-if="!currentMetrics.length" description="暂无指标" />
+          <a-empty v-if="!filteredMetrics.length" description="无匹配指标" />
         </div>
       </div>
 
-      <!-- 右侧：紧凑三列配置架 + 超大屏结果展示区 -->
+      <!-- 右侧：配置架组件 + 结果与可视化展示区 + 底部分屏明细穿透 -->
       <div class="olap-main">
-        <div v-show="!shelfCollapsed" class="dmp-card shelf-card">
-          <!-- 紧凑三列拖拽配置架：行维度 | 透视列 | 度量指标 -->
-          <div class="shelf-grid-3">
-            <div
-              class="shelf-box drop-zone"
-              :class="{ 'drop-over': dragOverZone === 'rows' }"
-              @dragover.prevent="dragOverZone = 'rows'"
-              @dragleave="dragOverZone = ''"
-              @drop="onDropShelf('rows')"
-            >
-              <span class="shelf-box-title">行维度</span>
-              <div class="shelf-pills">
-                <a-tag
-                  v-for="(d, idx) in olap.rowDims"
-                  :key="d"
-                  color="arcoblue"
-                  size="small"
-                  closable
-                  draggable="true"
-                  class="draggable-pill"
-                  @dragstart="onDragStart($event, 'dim', d, 'rows', idx)"
-                  @dragover.prevent
-                  @drop.stop="onDropPill('rows', idx)"
-                  @close="toggleRowDim(d)"
-                >
-                  {{ dimNameMap[d] || d }}
-                </a-tag>
-                <span v-if="!olap.rowDims.length" class="shelf-placeholder">拖入或点击「行」</span>
-              </div>
+        <OlapShelfBar
+          v-show="!isReadOnlyReport && !shelfCollapsed"
+          :olap="olap"
+          :current-dimensions="currentDimensions"
+          :dim-name-map="dimNameMap"
+          :metric-name-map="metricNameMap"
+          :metric-unit-map="metricUnitMap"
+          :metric-formats="effectiveMetricFormats"
+          :dim-candidates="dimCandidates"
+          :drill-stack="drillStack"
+          v-model:drag-over-zone="dragOverZone"
+          @drag-start="onDragStart"
+          @drop-shelf="onDropShelf"
+          @drop-pill="onDropPill"
+          @toggle-row-dim="toggleRowDim"
+          @toggle-col-dim="toggleColDim"
+          @toggle-metric="toggleMetric"
+          @open-adhoc-metric="openAdHocMetricModal"
+          @remove-adhoc-metric="removeAdHocMetric"
+          @promote-adhoc-metric="openPromoteAdHocModal"
+          @update-metric-format="updateMetricFormat"
+          @reset-metric-format="resetMetricFormat"
+          @apply-date-preset="applyDatePreset"
+          @clear-date-preset="clearDatePreset"
+          @add-filter="addFilterForDim"
+          @add-having="addHavingFilter"
+          @filter-dim-change="onFilterDimChange"
+          @filter-op-change="onFilterOpChange"
+          @sync-filter-value="syncFilterValue"
+          @sync-filter-text="syncFilterTextValue"
+          @sync-filter-range="syncFilterRangeValue"
+          @remove-filter="removeFilter"
+          @remove-having="removeHaving"
+          @ensure-candidates="ensureDimCandidates"
+          @search-candidates="onDimCandidateSearch"
+          @drill-back="drillBack"
+          @drill-back-to="drillBackTo"
+          @schedule-query="scheduleAutoQuery"
+        />
+
+        <!-- 主画布：简洁视图标题头 + 独立 KPI 指标带 + 图表/表格渲染区 -->
+        <div class="dmp-card result-card">
+          <div class="canvas-view-header">
+            <div class="canvas-view-heading">
+              <span class="canvas-view-dot" />
+              <span class="canvas-view-title">{{ currentVizTitle }}</span>
+              <span v-if="currentDataset?.model_name" class="canvas-view-model">{{ currentDataset.model_name }}</span>
             </div>
 
-            <div
-              class="shelf-box drop-zone"
-              :class="{ 'drop-over': dragOverZone === 'cols' }"
-              @dragover.prevent="dragOverZone = 'cols'"
-              @dragleave="dragOverZone = ''"
-              @drop="onDropShelf('cols')"
-            >
-              <span class="shelf-box-title">透视列</span>
-              <div class="shelf-pills">
-                <a-tag
-                  v-for="(d, idx) in olap.colDims"
-                  :key="d"
-                  color="purple"
-                  size="small"
-                  closable
-                  draggable="true"
-                  class="draggable-pill"
-                  @dragstart="onDragStart($event, 'dim', d, 'cols', idx)"
-                  @dragover.prevent
-                  @drop.stop="onDropPill('cols', idx)"
-                  @close="toggleColDim(d)"
-                >
-                  {{ dimNameMap[d] || d }}
-                </a-tag>
-                <span v-if="!olap.colDims.length" class="shelf-placeholder">拖入生成交叉表</span>
-              </div>
-            </div>
-
-            <div
-              class="shelf-box drop-zone"
-              :class="{ 'drop-over': dragOverZone === 'metrics' }"
-              @dragover.prevent="dragOverZone = 'metrics'"
-              @dragleave="dragOverZone = ''"
-              @drop="onDropShelf('metrics')"
-            >
-              <span class="shelf-box-title">度量指标</span>
-              <div class="shelf-pills">
-                <a-tag
-                  v-for="m in olap.metrics"
-                  :key="m"
-                  color="green"
-                  size="small"
-                  closable
-                  @close="toggleMetric(m)"
-                >
-                  {{ metricNameMap[m] || m }}
-                </a-tag>
-                <span v-if="!olap.metrics.length" class="shelf-placeholder">拖入或点击指标</span>
-              </div>
+            <div v-if="queryMeta" class="query-meta-quiet">
+              <span>{{ queryMeta.rowCount }} 行</span>
+              <span class="meta-dot">·</span>
+              <span>{{ queryMeta.durationMs }} ms</span>
+              <template v-if="!isReadOnlyReport && queryMeta.hitCache">
+                <span class="meta-dot">·</span>
+                <span class="meta-cache">缓存</span>
+              </template>
+              <template v-if="!isReadOnlyReport && queryMeta.hitPreAgg">
+                <span class="meta-dot">·</span>
+                <span class="meta-cache">{{ queryMeta.hitPreAgg }}</span>
+              </template>
+              <template v-if="!isReadOnlyReport && queryMeta.prunedJoins?.length">
+                <span class="meta-dot">·</span>
+                <a-tooltip :content="`按需裁剪未使用维表：${queryMeta.prunedJoins.join(', ')}`">
+                  <span class="meta-pruned">裁剪 {{ queryMeta.prunedJoins.length }} 维表</span>
+                </a-tooltip>
+              </template>
+              <template v-if="queryMeta.warnings?.length">
+                <span class="meta-dot">·</span>
+                <a-tooltip :content="queryMeta.warnings.join('；')">
+                  <span class="meta-warn" @click="debugDrawerVisible = true">⚠ {{ queryMeta.warnings.length }} 项提示</span>
+                </a-tooltip>
+              </template>
             </div>
           </div>
 
-          <!-- 单行精简参数控制条 + 按需筛选开关 -->
-          <div class="olap-controls">
-            <a-space wrap size="mini">
-              <span class="ctrl-item">
-                <span class="ctrl-label">日期</span>
-                <a-range-picker
-                  v-model="dateRangeModel"
-                  size="mini"
-                  allow-clear
-                  style="width: 214px"
-                  value-format="YYYY-MM-DD"
-                  :placeholder="['开始日期', '结束日期']"
-                />
-                <a-dropdown trigger="click">
-                  <a-button size="mini">预设 ▾</a-button>
-                  <template #content>
-                    <a-doption @click="applyDatePreset('7d')">近 7 天</a-doption>
-                    <a-doption @click="applyDatePreset('30d')">近 30 天</a-doption>
-                    <a-doption @click="applyDatePreset('nov')">2026 年 11 月</a-doption>
-                    <a-doption @click="applyDatePreset('all')">不限时间</a-doption>
-                  </template>
-                </a-dropdown>
-              </span>
-              <a-select v-model="olap.timeGranularity" size="mini" allow-clear placeholder="粒度" style="width: 72px">
-                <a-option value="day">按日</a-option>
-                <a-option value="week">按周</a-option>
-                <a-option value="month">按月</a-option>
-                <a-option value="quarter">按季</a-option>
-                <a-option value="year">按年</a-option>
-              </a-select>
-              <a-select v-model="olap.compareType" size="mini" allow-clear placeholder="对比" style="width: 82px">
-                <a-option value="YOY">同比 YOY</a-option>
-                <a-option value="MOM">环比 MOM</a-option>
-              </a-select>
-              <a-select v-model="olap.orderBy" size="mini" allow-clear placeholder="排序" style="width: 96px">
-                <a-option v-for="m in olap.metrics" :key="m" :value="m">{{ metricNameMap[m] || m }}</a-option>
-                <a-option v-for="d in [...olap.rowDims, ...olap.colDims]" :key="d" :value="d">{{ dimNameMap[d] || d }}</a-option>
-              </a-select>
-              <a-select v-if="olap.orderBy" v-model="olap.orderDir" size="mini" style="width: 58px">
-                <a-option value="DESC">降序</a-option>
-                <a-option value="ASC">升序</a-option>
-              </a-select>
-              <a-select v-model="olap.limit" size="mini" style="width: 82px">
-                <a-option :value="50">Top 50</a-option>
-                <a-option :value="100">Top 100</a-option>
-                <a-option :value="500">Top 500</a-option>
-                <a-option :value="2000">Top 2000</a-option>
-              </a-select>
-              <a-button size="mini" type="dashed" @click="addFilterForDim(currentDimensions[0]?.dim_code || '')">
-                + 维度筛选{{ olap.filters.length ? `(${olap.filters.length})` : '' }}
-              </a-button>
-              <a-button size="mini" type="dashed" @click="addHavingFilter">
-                + 指标阈值{{ olap.having.length ? `(${olap.having.length})` : '' }}
-              </a-button>
-            </a-space>
-          </div>
+          <!-- 1. 增强交叉透视表 -->
+          <OlapPivotTable
+            v-if="resultTab === 'pivot'"
+            :pivot-data="pivotData"
+            :model-code="olap.modelCode"
+            :metric-name-map="metricNameMap"
+            :metric-unit-map="metricUnitMap"
+            :metric-formats="effectiveMetricFormats"
+            :free-drill-dims="unusedDimensions"
+            :order-by="olap.orderBy"
+            :order-dir="olap.orderDir"
+            :read-only="isReadOnlyReport"
+            :allow-export="isReadOnlyReport ? publishOptions.allowExport : true"
+            :allow-drillthrough="isReadOnlyReport ? publishOptions.allowDrillthrough : true"
+            :scroll-max-height="drillthroughState.visible ? '340px' : '540px'"
+            @drill="drillIntoValue"
+            @cell-select="onPivotCellSelect"
+            @cell-drillthrough="openCellDrillthrough"
+            @cell-context-action="onPivotCellContextAction"
+            @update-metric-format="updateMetricFormat"
+            @reset-metric-format="resetMetricFormat"
+            @sort-change="onPivotSortChange"
+          />
 
-          <!-- 仅在存在筛选条件时按需展开，平时零占位 -->
-          <div v-if="olap.filters.length || olap.having.length" class="shelf-filters-inline">
-            <div v-for="(flt, idx) in olap.filters" :key="'f_' + idx" class="filter-pill">
-              <a-select
-                v-model="flt.dim"
-                size="mini"
-                style="width: 100px"
-                placeholder="维度"
-                @change="ensureDimCandidates(flt.dim)"
-              >
-                <a-option v-for="dim in currentDimensions" :key="dim.dim_code" :value="dim.dim_code">
-                  {{ dim.dim_name || dim.dim_code }}
+          <!-- 2. 明细数据表（套用列级独立格式） -->
+          <template v-else-if="resultTab === 'table'">
+            <div v-if="queryRows.length && !isReadOnlyReport" class="pivot-toolbar">
+              <a-space size="small">
+                <span style="font-size: 12.5px; color: var(--dmp-text-secondary)">快速表计算：</span>
+                <a-radio-group v-model="tableCalcMode" type="button" size="small">
+                  <a-radio value="none">关闭</a-radio>
+                  <a-radio value="rank">排名 Rank</a-radio>
+                  <a-radio value="running">累计求和</a-radio>
+                  <a-radio value="share">总计占比 %</a-radio>
+                </a-radio-group>
+              </a-space>
+              <a-select v-if="tableCalcMode !== 'none'" v-model="activeVisualMetric" size="small" style="width: 168px">
+                <a-option v-for="m in numericColumns" :key="m" :value="m">
+                  计算列：{{ metricNameMap[m] || m }}
                 </a-option>
               </a-select>
-              <span class="filter-eq">IN</span>
-              <a-select
-                v-model="flt.values"
-                size="mini"
-                multiple
-                allow-create
-                allow-search
-                :max-tag-count="2"
-                style="min-width: 130px; max-width: 220px"
-                placeholder="选值"
-                @focus="ensureDimCandidates(flt.dim)"
-                @change="syncFilterValue(flt)"
-              >
-                <a-option v-for="v in (dimCandidates[flt.dim] || [])" :key="v" :value="v">{{ v }}</a-option>
-              </a-select>
-              <a-button size="mini" type="text" status="danger" @click="removeFilter(idx)">×</a-button>
+            </div>
+            <a-table
+              :data="computedDetailRows"
+              :pagination="{ pageSize: 20 }"
+              size="small"
+              :bordered="{ wrapper: true, cell: false }"
+              :scroll="{ x: 'max-content', y: drillthroughState.visible ? 320 : 500 }"
+            >
+              <template #columns>
+                <a-table-column
+                  v-for="col in detailTableKeys"
+                  :key="col"
+                  :title="detailColTitle(col)"
+                  :data-index="col"
+                  :sortable="{ sortDirections: ['ascend', 'descend'] }"
+                >
+                  <template #cell="{ record }">
+                    <template v-if="col.endsWith('_growth_rate')">
+                      <a-tag
+                        v-if="record[col] !== null && record[col] !== undefined"
+                        size="small"
+                        :color="Number(record[col]) >= 0 ? 'green' : 'red'"
+                        bordered
+                      >
+                        {{ Number(record[col]) >= 0 ? '+' : '' }}{{ (Number(record[col]) * 100).toFixed(2) }}%
+                        {{ Number(record[col]) >= 0 ? '▲' : '▼' }}
+                      </a-tag>
+                      <span v-else>-</span>
+                    </template>
+                    <a-tag v-else-if="col === '_calc_rank'" size="small" color="arcoblue" bordered>
+                      #{{ record[col] }}
+                    </a-tag>
+                    <span v-else-if="col === '_calc_share'" style="font-weight: 600; color: #722ed1">
+                      {{ record[col] }}%
+                    </span>
+                    <span v-else-if="typeof record[col] === 'number'" style="font-variant-numeric: tabular-nums">
+                      {{ formatMetricByCode(record[col], col) }}
+                    </span>
+                    <span v-else>{{ record[col] ?? '-' }}</span>
+                  </template>
+                </a-table-column>
+              </template>
+            </a-table>
+          </template>
+
+          <!-- 3. ECharts 多维图表引擎 -->
+          <OlapChartPanel
+            v-else
+            :rows="detailOnlyRows"
+            :row-dims="olap.rowDims"
+            :col-dims="olap.colDims"
+            :numeric-columns="numericColumns"
+            v-model:active-metric="activeVisualMetric"
+            v-model:chart-kind="chartKind"
+            :model-code="olap.modelCode"
+            :dim-name-map="dimNameMap"
+            :metric-name-map="metricNameMap"
+            @drill="(v) => !isReadOnlyReport && drillIntoValue(v)"
+          />
+
+          <!-- 底部分屏单元格明细穿透面板（无遮挡、可拖拽高度、点击其他单元格自动联动刷新） -->
+          <div
+            v-if="drillthroughState.visible"
+            class="drillthrough-split-pane"
+            :style="{ height: drillthroughState.maximized ? '540px' : `${drillthroughState.height}px` }"
+          >
+            <div
+              class="dt-resize-handle"
+              title="上下拖拽调整明细面板高度"
+              @mousedown.prevent="startResizeDrillthrough"
+            >
+              <span class="dt-resize-grip" />
             </div>
 
-            <div v-for="(hv, idx) in olap.having" :key="'h_' + idx" class="filter-pill">
-              <a-select v-model="hv.metric" size="mini" style="width: 100px" placeholder="指标" @change="scheduleAutoQuery">
-                <a-option v-for="m in olap.metrics" :key="m" :value="m">{{ metricNameMap[m] || m }}</a-option>
-              </a-select>
-              <a-select v-model="hv.op" size="mini" style="width: 54px" @change="scheduleAutoQuery">
-                <a-option value=">">&gt;</a-option>
-                <a-option value=">=">&ge;</a-option>
-                <a-option value="<">&lt;</a-option>
-                <a-option value="<=">&le;</a-option>
-                <a-option value="=">=</a-option>
-              </a-select>
-              <a-input-number v-model="hv.value" size="mini" style="width: 84px" placeholder="阈值" @change="scheduleAutoQuery" />
-              <a-button size="mini" type="text" status="danger" @click="removeHaving(idx)">×</a-button>
+            <div class="dt-header">
+              <a-space size="mini" wrap>
+                <span class="dt-title">底层明细穿透</span>
+                <a-tag v-if="drillthroughState.metricLabel" size="small" color="arcoblue" bordered>
+                  {{ drillthroughState.metricLabel }}：{{ formatMetricByCode(drillthroughState.cellValue, drillthroughState.lastPayload?.metric || '') }}
+                </a-tag>
+                <a-tag v-for="ctx in drillthroughState.contextTags" :key="ctx.label" size="small" color="purple" bordered>
+                  {{ ctx.label }} = {{ ctx.value }}
+                </a-tag>
+                <a-tag v-if="drillthroughState.meta" size="small" color="green" bordered>
+                  {{ drillthroughState.meta.rowCount }} 条 · {{ drillthroughState.meta.durationMs }} ms
+                </a-tag>
+              </a-space>
+
+              <a-space size="small">
+                <a-select
+                  v-model="drillthroughState.limit"
+                  size="small"
+                  style="width: 100px"
+                  @change="reloadDrillthrough"
+                >
+                  <a-option :value="50">前 50 行</a-option>
+                  <a-option :value="200">前 200 行</a-option>
+                  <a-option :value="500">前 500 行</a-option>
+                </a-select>
+                <a-button v-if="!isReadOnlyReport" size="small" @click="drillthroughState.showSql = !drillthroughState.showSql">
+                  {{ drillthroughState.showSql ? '隐藏 SQL' : 'SQL' }}
+                </a-button>
+                <a-button
+                  v-if="!isReadOnlyReport || publishOptions.allowExport"
+                  size="small"
+                  type="outline"
+                  :disabled="!drillthroughState.rows.length"
+                  @click="exportDrillthroughCsv"
+                >
+                  导出 CSV
+                </a-button>
+                <a-button size="small" @click="drillthroughState.maximized = !drillthroughState.maximized">
+                  {{ drillthroughState.maximized ? '还原' : '展开' }}
+                </a-button>
+                <a-button size="small" type="text" @click="drillthroughState.visible = false">✕</a-button>
+              </a-space>
+            </div>
+
+            <div class="dt-body">
+              <div
+                v-if="drillthroughState.showSql && drillthroughState.meta?.compiledSql"
+                class="dmp-code-block"
+                style="margin-bottom: 8px; max-height: 110px; overflow: auto"
+              >
+                {{ drillthroughState.meta.compiledSql }}
+              </div>
+              <a-spin :loading="drillthroughState.loading" style="width: 100%">
+                <a-table
+                  v-if="drillthroughState.rows.length"
+                  :data="drillthroughState.rows"
+                  :pagination="{ pageSize: 15, simple: true }"
+                  size="small"
+                  :bordered="{ wrapper: true, cell: false }"
+                  :scroll="{ x: 'max-content', y: Math.max(120, (drillthroughState.maximized ? 540 : drillthroughState.height) - 110) }"
+                >
+                  <template #columns>
+                    <a-table-column
+                      v-for="col in drillthroughColumns"
+                      :key="col"
+                      :title="dimNameMap[col] || metricNameMap[col] || col"
+                      :data-index="col"
+                    >
+                      <template #cell="{ record }">
+                        <span v-if="typeof record[col] === 'number'" style="font-variant-numeric: tabular-nums">
+                          {{ formatMetricValue(record[col]) }}
+                        </span>
+                        <span v-else>{{ record[col] ?? '-' }}</span>
+                      </template>
+                    </a-table-column>
+                  </template>
+                </a-table>
+                <a-empty v-else-if="!drillthroughState.loading" description="当前单元格下无可见明细记录（可能受 RLS 行级权限过滤）" />
+              </a-spin>
             </div>
           </div>
+        </div>
+      </div>
 
-          <!-- 下钻面包屑条 -->
-          <div v-if="drillStack.length" class="drill-bar">
-            <span style="font-size: 12px; font-weight: 600; color: #165dff">下钻路径：</span>
-            <a-tag v-for="(step, idx) in drillStack" :key="idx" size="small" color="arcoblue" bordered>
-              {{ dimNameMap[step.dim] || step.dim }} = {{ step.val }}
-            </a-tag>
-            <a-button size="mini" type="text" @click="drillBack">← 返回上一级</a-button>
+      <!-- 右侧：Quick BI / FineBI 风格可折叠可视化类型竖排图标栏 -->
+      <aside class="dmp-card olap-viz-rail" :class="{ collapsed: vizRailCollapsed }" aria-label="可视化类型切换">
+        <div class="viz-rail-header">
+          <span v-if="!vizRailCollapsed" class="viz-rail-title">可视化</span>
+          <a-tooltip position="left" :content="vizRailCollapsed ? '展开可视化面板' : '收起为图标栏'">
+            <button
+              type="button"
+              class="viz-rail-toggle"
+              @click="vizRailCollapsed = !vizRailCollapsed"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path v-if="vizRailCollapsed" d="M10 3.5L5.5 8L10 12.5" />
+                <path v-else d="M6 3.5L10.5 8L6 12.5" />
+              </svg>
+            </button>
+          </a-tooltip>
+        </div>
+
+        <!-- 表格视图分组 -->
+        <div class="viz-rail-section">
+          <div v-if="!vizRailCollapsed" class="viz-rail-group-label">表格</div>
+          <div class="viz-rail-grid">
+            <a-tooltip
+              v-for="item in VIZ_TABLE_ITEMS"
+              :key="item.id"
+              position="left"
+              :content="item.fullTitle"
+            >
+              <button
+                type="button"
+                class="viz-tile"
+                :class="{ active: isVizActive(item.tab) }"
+                @click="selectVizTab(item.tab)"
+              >
+                <svg v-if="item.id === 'pivot'" class="viz-tile-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="2.5" y="2.5" width="15" height="15" rx="2" />
+                  <path d="M2.5 7.5h15M7.5 2.5v15" />
+                  <path d="M11 11.5h4M11 14.5h2.5" stroke-linecap="round" />
+                </svg>
+                <svg v-else class="viz-tile-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="2.5" y="3" width="15" height="14" rx="2" />
+                  <path d="M2.5 7.5h15M2.5 12h15" />
+                </svg>
+                <span v-if="!vizRailCollapsed" class="viz-tile-label">{{ item.label }}</span>
+              </button>
+            </a-tooltip>
           </div>
         </div>
 
-        <!-- 超大屏查询结果与多维可视化区 -->
-        <div class="dmp-card result-card">
-          <!-- 单行融合摘要条（核心指标合计 + 性能元数据） -->
-          <div v-if="summaryKpis.length || queryMeta" class="result-summary-bar">
-            <div class="rs-kpis">
-              <span v-for="kpi in summaryKpis" :key="kpi.key" class="rs-kpi-chip" :title="`均值 ${formatNum(kpi.avg)} · 峰值 ${formatNum(kpi.max)}`">
-                <span class="rs-kpi-name">{{ kpi.label }}</span>
-                <strong class="rs-kpi-val">{{ formatNum(kpi.sum) }}</strong>
-              </span>
-            </div>
-            <a-space v-if="queryMeta" size="mini" wrap>
-              <a-tag size="small" color="green" bordered>{{ queryMeta.durationMs }} ms</a-tag>
-              <a-tag size="small" :color="queryMeta.hitCache ? 'arcoblue' : 'gray'" bordered>
-                {{ queryMeta.hitCache ? '缓存命中' : '实时计算' }}
-              </a-tag>
-              <a-tag size="small" :color="queryMeta.hitPreAgg ? 'purple' : 'gray'" bordered>
-                {{ queryMeta.hitPreAgg || '动态 Join' }}
-              </a-tag>
-              <a-tag size="small" bordered>{{ queryMeta.rowCount }} 行</a-tag>
-            </a-space>
+        <div class="viz-rail-divider" />
+
+        <!-- 图表视图分组（10 种图表全部一触直达） -->
+        <div class="viz-rail-section">
+          <div v-if="!vizRailCollapsed" class="viz-rail-group-label">图表</div>
+          <div class="viz-rail-grid">
+            <a-tooltip
+              v-for="item in VIZ_CHART_ITEMS"
+              :key="item.kind"
+              position="left"
+              :content="item.fullTitle"
+            >
+              <button
+                type="button"
+                class="viz-tile"
+                :class="{ active: isVizActive('chart', item.kind) }"
+                @click="selectVizTab('chart', item.kind)"
+              >
+                <!-- 柱状图 -->
+                <svg v-if="item.kind === 'bar'" class="viz-tile-icon" viewBox="0 0 20 20" fill="currentColor">
+                  <rect x="3" y="10" width="3.4" height="7" rx="0.8" />
+                  <rect x="8.3" y="4.5" width="3.4" height="12.5" rx="0.8" />
+                  <rect x="13.6" y="7.5" width="3.4" height="9.5" rx="0.8" />
+                </svg>
+                <!-- 堆叠柱 -->
+                <svg v-else-if="item.kind === 'bar_stack'" class="viz-tile-icon" viewBox="0 0 20 20" fill="currentColor">
+                  <rect x="3" y="11" width="3.4" height="6" rx="0.6" />
+                  <rect x="3" y="7" width="3.4" height="3.2" rx="0.6" opacity="0.42" />
+                  <rect x="8.3" y="8" width="3.4" height="9" rx="0.6" />
+                  <rect x="8.3" y="3.5" width="3.4" height="3.7" rx="0.6" opacity="0.42" />
+                  <rect x="13.6" y="10" width="3.4" height="7" rx="0.6" />
+                  <rect x="13.6" y="5.5" width="3.4" height="3.7" rx="0.6" opacity="0.42" />
+                </svg>
+                <!-- 水平条形图 -->
+                <svg v-else-if="item.kind === 'hbar'" class="viz-tile-icon" viewBox="0 0 20 20" fill="currentColor">
+                  <rect x="3" y="3.5" width="13" height="3.2" rx="0.8" />
+                  <rect x="3" y="8.4" width="9.5" height="3.2" rx="0.8" />
+                  <rect x="3" y="13.3" width="11.5" height="3.2" rx="0.8" />
+                </svg>
+                <!-- 折线图 -->
+                <svg v-else-if="item.kind === 'line'" class="viz-tile-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M2.8 14.5L7.4 9.2L11.4 11.8L17.2 5" />
+                  <circle cx="7.4" cy="9.2" r="1.3" fill="currentColor" stroke="none" />
+                  <circle cx="11.4" cy="11.8" r="1.3" fill="currentColor" stroke="none" />
+                  <circle cx="17.2" cy="5" r="1.3" fill="currentColor" stroke="none" />
+                </svg>
+                <!-- 面积图 -->
+                <svg v-else-if="item.kind === 'area'" class="viz-tile-icon" viewBox="0 0 20 20" fill="none">
+                  <path d="M2.8 15.5L7.4 9.5L11.6 11.8L17.2 5.5V16.5H2.8Z" fill="currentColor" fill-opacity="0.22" />
+                  <path d="M2.8 15.5L7.4 9.5L11.6 11.8L17.2 5.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <!-- 环形图 -->
+                <svg v-else-if="item.kind === 'donut'" class="viz-tile-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.6">
+                  <circle cx="10" cy="10" r="6" stroke-opacity="0.25" />
+                  <path d="M10 4a6 6 0 0 1 6 6" stroke-linecap="round" />
+                </svg>
+                <!-- 双轴组合图 -->
+                <svg v-else-if="item.kind === 'combo'" class="viz-tile-icon" viewBox="0 0 20 20" fill="none">
+                  <rect x="3" y="11" width="3" height="6" rx="0.6" fill="currentColor" fill-opacity="0.42" />
+                  <rect x="8.5" y="8.5" width="3" height="8.5" rx="0.6" fill="currentColor" fill-opacity="0.42" />
+                  <rect x="14" y="10" width="3" height="7" rx="0.6" fill="currentColor" fill-opacity="0.42" />
+                  <path d="M4.5 8L10 5L15.5 6.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <!-- 散点图 -->
+                <svg v-else-if="item.kind === 'scatter'" class="viz-tile-icon" viewBox="0 0 20 20" fill="currentColor">
+                  <path d="M3 3.5V17H17" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity="0.45" />
+                  <circle cx="7" cy="12.5" r="1.7" />
+                  <circle cx="10.5" cy="9" r="1.7" />
+                  <circle cx="14.5" cy="6" r="1.7" />
+                  <circle cx="13.5" cy="11.5" r="1.4" opacity="0.6" />
+                </svg>
+                <!-- 漏斗图 -->
+                <svg v-else-if="item.kind === 'funnel'" class="viz-tile-icon" viewBox="0 0 20 20" fill="currentColor">
+                  <path d="M3 4H17L15 7.2H5L3 4Z" />
+                  <path d="M5.4 8.6H14.6L13 11.8H7L5.4 8.6Z" opacity="0.72" />
+                  <path d="M7.6 13.2H12.4L11.2 16.4H8.8L7.6 13.2Z" opacity="0.45" />
+                </svg>
+                <!-- 矩阵热力图 -->
+                <svg v-else class="viz-tile-icon" viewBox="0 0 20 20" fill="currentColor">
+                  <rect x="3" y="3" width="4" height="4" rx="0.8" opacity="0.3" />
+                  <rect x="8" y="3" width="4" height="4" rx="0.8" opacity="0.75" />
+                  <rect x="13" y="3" width="4" height="4" rx="0.8" />
+                  <rect x="3" y="8" width="4" height="4" rx="0.8" opacity="0.65" />
+                  <rect x="8" y="8" width="4" height="4" rx="0.8" />
+                  <rect x="13" y="8" width="4" height="4" rx="0.8" opacity="0.45" />
+                  <rect x="3" y="13" width="4" height="4" rx="0.8" />
+                  <rect x="8" y="13" width="4" height="4" rx="0.8" opacity="0.35" />
+                  <rect x="13" y="13" width="4" height="4" rx="0.8" opacity="0.75" />
+                </svg>
+                <span v-if="!vizRailCollapsed" class="viz-tile-label">{{ item.label }}</span>
+              </button>
+            </a-tooltip>
           </div>
+        </div>
+      </aside>
+    </div>
 
-          <a-tabs v-model:active-key="resultTab" type="rounded" size="small">
-            <!-- 1. 交叉透视表（支持多列嵌套合并表头 + 多指标并列 + 行布局切换） -->
-            <a-tab-pane key="pivot" title="交叉透视表">
-              <div v-if="pivotData" class="pivot-wrap">
-                <div class="pivot-toolbar">
-                  <span style="font-size: 12px; color: var(--dmp-text-secondary)">
-                    行：<b>{{ pivotData.rowLabel }}</b> × 列：<b>{{ pivotData.colLabel }}</b>
-                    <a-tag v-if="pivotData.truncatedCols" size="small" color="orange" bordered style="margin-left: 8px">
-                      列组合过多，已截断至前 120 列（共 {{ pivotData.totalColCount }} 列）
-                    </a-tag>
-                    <span v-else style="margin-left: 8px; opacity: 0.7">
-                      （{{ pivotData.hasMultiRowDims && pivotRowLayout === 'tree' ? '点击一级行分组可折叠，' : '' }}点击行头可下钻）
-                    </span>
-                  </span>
-                  <a-space size="small" wrap>
-                    <a-radio-group v-if="pivotData.hasMultiRowDims" v-model="pivotRowLayout" type="button" size="mini">
-                      <a-radio value="tree">树形折叠</a-radio>
-                      <a-radio value="tabular">平铺表格</a-radio>
-                    </a-radio-group>
-                    <a-checkbox v-model="pivotHeatmap"><span style="font-size: 12px">热力色阶</span></a-checkbox>
-                    <a-checkbox v-model="pivotShowPct"><span style="font-size: 12px">占比 %</span></a-checkbox>
-                    <a-select
-                      v-model="pivotSelectedMetrics"
-                      size="mini"
-                      multiple
-                      :max-tag-count="2"
-                      style="min-width: 170px; max-width: 280px"
-                      placeholder="选择并列指标"
-                    >
-                      <a-option v-for="m in numericColumns" :key="m" :value="m">
-                        {{ metricNameMap[m] || m }}
-                      </a-option>
-                    </a-select>
-                    <a-button size="mini" type="outline" @click="exportPivotCsv">导出透视表</a-button>
-                  </a-space>
-                </div>
-                <div class="pivot-table-scroll">
-                  <table class="pivot-table">
-                    <thead>
-                      <tr v-for="(hRow, lvlIdx) in pivotData.colHeaderRows" :key="'hr_' + lvlIdx">
-                        <template v-if="lvlIdx === 0">
-                          <template v-if="pivotData.hasMultiRowDims && pivotRowLayout === 'tabular'">
-                            <th
-                              v-for="(rName, rIdx) in pivotData.rowDimNames"
-                              :key="'rc_' + rIdx"
-                              class="pivot-corner"
-                              :rowspan="pivotData.headerRowCount"
-                            >
-                              {{ rName }}
-                            </th>
-                          </template>
-                          <th v-else class="pivot-corner" :rowspan="pivotData.headerRowCount">
-                            {{ pivotData.rowLabel }} \ {{ pivotData.colLabel }}
-                          </th>
-                        </template>
-                        <th
-                          v-for="(cell, cIdx) in hRow"
-                          :key="`hc_${lvlIdx}_${cIdx}`"
-                          :colspan="cell.span"
-                          style="text-align: center"
-                        >
-                          {{ cell.label }}
-                        </th>
-                        <th
-                          v-if="lvlIdx === 0"
-                          class="pivot-total-col"
-                          :colspan="pivotData.metrics.length"
-                          :rowspan="pivotData.colHeaderRows.length"
-                          style="text-align: center"
-                        >
-                          行汇总
-                        </th>
-                      </tr>
-                      <tr v-if="pivotData.metrics.length > 1">
-                        <template v-for="col in pivotData.colKeys" :key="'sub_' + col">
-                          <th v-for="m in pivotData.metrics" :key="col + '_' + m" class="pivot-sub-th">
-                            {{ metricNameMap[m] || m }}
-                          </th>
-                        </template>
-                        <th v-for="m in pivotData.metrics" :key="'tot_' + m" class="pivot-sub-th pivot-total-col">
-                          {{ metricNameMap[m] || m }}
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody v-if="pivotData.hasMultiRowDims && pivotRowLayout === 'tabular'">
-                      <tr v-for="rowItem in pivotData.tabularRows" :key="'tab_' + rowItem.rk">
-                        <template v-for="(val, dimIdx) in rowItem.tuple" :key="'tdim_' + dimIdx">
-                          <td
-                            v-if="dimIdx > 0 || rowItem.firstColSpan > 0"
-                            :rowspan="dimIdx === 0 ? rowItem.firstColSpan : 1"
-                            class="pivot-row-head drill-link"
-                            title="点击按此值下钻"
-                            @click="drillIntoValue(dimIdx === 0 ? val : rowItem.rk)"
-                          >
-                            {{ val }}
-                          </td>
-                        </template>
-                        <template v-for="ck in pivotData.colKeys" :key="rowItem.rk + '_t_' + ck">
-                          <td
-                            v-for="m in pivotData.metrics"
-                            :key="rowItem.rk + '_t_' + ck + '_' + m"
-                            class="pivot-cell"
-                            :style="pivotCellStyle(rowItem.cells[ck]?.[m], pivotData.maxByMetric[m])"
-                          >
-                            <div>{{ formatNum(rowItem.cells[ck]?.[m]) }}</div>
-                            <div v-if="pivotShowPct && rowItem.cells[ck]?.[m]" class="pivot-pct">
-                              {{ ((rowItem.cells[ck][m] / Math.max(pivotData.grandTotals[m], 1)) * 100).toFixed(1) }}%
-                            </div>
-                          </td>
-                        </template>
-                        <td v-for="m in pivotData.metrics" :key="rowItem.rk + '_trt_' + m" class="pivot-total-cell">
-                          {{ formatNum(rowItem.rowTotals[m]) }}
-                        </td>
-                      </tr>
-                    </tbody>
-                    <tbody v-else>
-                      <template v-for="grp in pivotData.groups" :key="grp.key">
-                        <!-- 多级行维度时显示可折叠一级分组小计行 -->
-                        <tr v-if="pivotData.hasMultiRowDims" class="pivot-group-row">
-                          <td class="pivot-row-head pivot-group-head" @click="togglePivotGroup(grp.key)">
-                            <span class="pivot-toggle-icon">{{ collapsedPivotGroups[grp.key] ? '▸' : '▾' }}</span>
-                            <span>{{ grp.key }}</span>
-                            <span class="pivot-group-cnt">({{ grp.children.length }})</span>
-                          </td>
-                          <template v-for="ck in pivotData.colKeys" :key="grp.key + '_' + ck">
-                            <td v-for="m in pivotData.metrics" :key="grp.key + '_' + ck + '_' + m" class="pivot-group-cell">
-                              {{ formatNum(grp.totals[ck]?.[m]) }}
-                            </td>
-                          </template>
-                          <td v-for="m in pivotData.metrics" :key="grp.key + '_rt_' + m" class="pivot-total-cell">
-                            {{ formatNum(grp.rowTotals[m]) }}
-                          </td>
-                        </tr>
+    <!-- 模式二：即席 SQL 工作台组件 -->
+    <SqlAdhocPanel
+      v-else
+      ref="sqlPanelRef"
+      :datasources="datasources"
+      @state-change="(s) => { sqlPanelState.loading = s.loading; sqlPanelState.hasRows = s.hasRows; }"
+    />
 
-                        <!-- 明细行（单级行维度直接显示，多级行维度展开时显示） -->
-                        <template v-if="!pivotData.hasMultiRowDims || !collapsedPivotGroups[grp.key]">
-                          <tr v-for="rowItem in grp.children" :key="rowItem.rk">
-                            <td
-                              class="pivot-row-head drill-link"
-                              :style="pivotData.hasMultiRowDims ? { paddingLeft: '26px' } : {}"
-                              title="点击按此值下钻"
-                              @click="drillIntoValue(rowItem.rk)"
-                            >
-                              {{ pivotData.hasMultiRowDims ? rowItem.subLabel : rowItem.rk }}
-                            </td>
-                            <template v-for="ck in pivotData.colKeys" :key="rowItem.rk + '_' + ck">
-                              <td
-                                v-for="m in pivotData.metrics"
-                                :key="rowItem.rk + '_' + ck + '_' + m"
-                                class="pivot-cell"
-                                :style="pivotCellStyle(rowItem.cells[ck]?.[m], pivotData.maxByMetric[m])"
-                              >
-                                <div>{{ formatNum(rowItem.cells[ck]?.[m]) }}</div>
-                                <div v-if="pivotShowPct && rowItem.cells[ck]?.[m]" class="pivot-pct">
-                                  {{ ((rowItem.cells[ck][m] / Math.max(pivotData.grandTotals[m], 1)) * 100).toFixed(1) }}%
-                                </div>
-                              </td>
-                            </template>
-                            <td v-for="m in pivotData.metrics" :key="rowItem.rk + '_rt_' + m" class="pivot-total-cell">
-                              {{ formatNum(rowItem.rowTotals[m]) }}
-                            </td>
-                          </tr>
-                        </template>
-                      </template>
-                    </tbody>
-                    <tfoot>
-                      <tr>
-                        <td
-                          class="pivot-row-head"
-                          :colspan="pivotData.hasMultiRowDims && pivotRowLayout === 'tabular' ? pivotData.rowDimNames.length : 1"
-                        >
-                          列汇总
-                        </td>
-                        <template v-for="ck in pivotData.colKeys" :key="'ft_' + ck">
-                          <td v-for="m in pivotData.metrics" :key="'ft_' + ck + '_' + m" class="pivot-total-cell">
-                            {{ formatNum(pivotData.colTotals[ck]?.[m]) }}
-                          </td>
-                        </template>
-                        <td v-for="m in pivotData.metrics" :key="'gt_' + m" class="pivot-grand-total">
-                          {{ formatNum(pivotData.grandTotals[m]) }}
-                        </td>
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-              </div>
-              <a-empty
-                v-else
-                description="请至少选择 1 个行维度和 1 个透视列维度（或 2 个以上维度）以生成二维交叉透视表"
-              />
-            </a-tab-pane>
+    <!-- 调试与治理抽屉（集中收纳 RLS/CLS 权限模拟、真汇总/缓存开关、编译 SQL 诊断与工具操作） -->
+    <a-drawer
+      v-model:visible="debugDrawerVisible"
+      title="调试与治理中心"
+      :width="460"
+      :footer="false"
+    >
+      <div class="debug-section">
+        <div class="debug-section-title">数据权限模拟（RLS 行级过滤 / CLS 列级脱敏）</div>
+        <a-space direction="vertical" fill size="small">
+          <div class="debug-row">
+            <span>当前模拟角色</span>
+            <a-select v-model="simRole" size="small" allow-clear placeholder="管理员 (全部可见)" style="width: 210px">
+              <a-option value="regional_manager">大区经理 (RLS 区域隔离)</a-option>
+              <a-option value="guest">访客 (CLS 敏感列脱敏)</a-option>
+            </a-select>
+          </div>
+          <div v-if="simRole === 'regional_manager'" class="debug-row">
+            <span>所属大区</span>
+            <a-select v-model="simRegion" size="small" allow-create style="width: 210px">
+              <a-option value="华东区">华东区</a-option>
+              <a-option value="华北区">华北区</a-option>
+              <a-option value="华南区">华南区</a-option>
+              <a-option value="西南区">西南区</a-option>
+            </a-select>
+          </div>
+        </a-space>
+      </div>
 
-            <!-- 2. 明细数据表（含快速表计算 & 同比环比） -->
-            <a-tab-pane key="table" title="明细数据表">
-              <div v-if="queryRows.length" class="pivot-toolbar">
-                <a-space size="small">
-                  <span style="font-size: 12px; color: var(--dmp-text-secondary)">快速表计算：</span>
-                  <a-radio-group v-model="tableCalcMode" type="button" size="mini">
-                    <a-radio value="none">关闭</a-radio>
-                    <a-radio value="rank">排名 Rank</a-radio>
-                    <a-radio value="running">累计求和</a-radio>
-                    <a-radio value="share">总计占比 %</a-radio>
-                  </a-radio-group>
-                </a-space>
-                <a-select v-if="tableCalcMode !== 'none'" v-model="activeVisualMetric" size="mini" style="width: 140px">
-                  <a-option v-for="m in numericColumns" :key="m" :value="m">
-                    计算列：{{ metricNameMap[m] || m }}
+      <a-divider style="margin: 14px 0" />
+
+      <div class="debug-section">
+        <div class="debug-section-title">查询引擎与计算策略</div>
+        <a-space direction="vertical" fill size="small">
+          <div class="debug-row">
+            <span>SQL 真汇总 (DuckDB GROUPING SETS)</span>
+            <a-switch v-model="pivotTrueTotals" size="small" />
+          </div>
+          <div class="debug-row">
+            <span>启用服务端查询缓存</span>
+            <a-switch v-model="olap.useCache" size="small" />
+          </div>
+          <div class="debug-row">
+            <span>配置变更自动触发查询</span>
+            <a-switch v-model="autoQuery" size="small" />
+          </div>
+        </a-space>
+      </div>
+
+      <a-divider style="margin: 14px 0" />
+
+      <div class="debug-section">
+        <div class="debug-section-title">高级工具操作</div>
+        <a-space wrap size="small">
+          <a-button size="small" :disabled="!olap.rowDims.length && !olap.colDims.length" @click="swapRowsAndCols">
+            行列转置
+          </a-button>
+          <a-button size="small" :loading="exportingStream" @click="exportStreamCsv">
+            流式导出 CSV
+          </a-button>
+          <a-button size="small" status="danger" @click="resetOlap">
+            重置当前分析
+          </a-button>
+        </a-space>
+      </div>
+
+      <a-divider style="margin: 14px 0" />
+
+      <div class="debug-section">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px">
+          <span class="debug-section-title" style="margin-bottom: 0">编译 SQL 诊断</span>
+          <a-button size="mini" @click="copyCompiledSql">复制 SQL</a-button>
+        </div>
+        <a-alert
+          v-if="queryMeta?.warnings?.length"
+          type="warning"
+          style="margin-bottom: 10px"
+        >
+          <div v-for="(w, wIdx) in queryMeta.warnings" :key="wIdx" style="font-size: 12px; line-height: 1.55">
+            {{ w }}
+          </div>
+        </a-alert>
+        <div v-if="queryMeta?.prunedJoins?.length" style="margin-bottom: 10px; font-size: 12px; color: var(--dmp-text-secondary)">
+          <span>已自动裁剪未使用维表：</span>
+          <a-space size="mini" wrap style="margin-top: 4px">
+            <a-tag v-for="pj in queryMeta.prunedJoins" :key="pj" size="small" color="cyan" bordered>{{ pj }}</a-tag>
+          </a-space>
+        </div>
+        <div class="dmp-code-block" style="max-height: 280px; overflow: auto">
+          {{ queryMeta?.compiledSql || '-- 点击「执行分析」查看编译后的语义 SQL' }}
+        </div>
+      </div>
+    </a-drawer>
+
+    <!-- 画布临时计算字段弹窗（M6.3） -->
+    <a-modal v-model:visible="adHocModalVisible" title="新建画布临时计算字段" ok-text="添加到指标架" @ok="confirmAddAdHocMetric">
+      <a-form :model="adHocForm" layout="vertical" size="small">
+        <a-form-item label="计算模式">
+          <a-radio-group v-model="adHocForm.mode" type="button">
+            <a-radio value="expr">派生公式（基于已发布指标）</a-radio>
+            <a-radio value="agg">动态聚合切换（SUM/AVG/COUNT_DISTINCT...）</a-radio>
+          </a-radio-group>
+        </a-form-item>
+        <a-row :gutter="10">
+          <a-col :span="12">
+            <a-form-item label="字段显示名称" required>
+              <a-input v-model="adHocForm.label" placeholder="例如：客单价 / 去重用户数" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
+            <a-form-item label="字段英文编码" required>
+              <a-input v-model="adHocForm.code" placeholder="例如：calc_aov" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+        <template v-if="adHocForm.mode === 'expr'">
+          <a-form-item label="计算公式（统一使用 {{metric_code}} 引用已发布指标，支持四则运算与 NULLIF/COALESCE/ABS/ROUND）" required>
+            <a-textarea
+              v-model="adHocForm.expr"
+              :auto-size="{ minRows: 2, maxRows: 4 }"
+              placeholder="例如：{{pay_amount}} / NULLIF({{paid_order_cnt}}, 0)"
+              style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace"
+            />
+          </a-form-item>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px">
+            <span style="font-size: 11.5px; color: var(--dmp-text-secondary)">点击插入指标符号：</span>
+            <a-tag
+              v-for="mt in currentMetrics"
+              :key="mt.metric_code"
+              size="small"
+              color="green"
+              style="cursor: pointer"
+              @click="adHocForm.expr = adHocForm.expr ? `${adHocForm.expr} {{${mt.metric_code}}}` : `{{${mt.metric_code}}}`"
+            >
+              {{ mt.metric_name }} ({{ mt.metric_code }})
+            </a-tag>
+          </div>
+        </template>
+        <template v-else>
+          <a-row :gutter="10">
+            <a-col :span="12">
+              <a-form-item label="聚合方式" required>
+                <a-select v-model="adHocForm.aggType">
+                  <a-option value="SUM">求和 SUM</a-option>
+                  <a-option value="AVG">均值 AVG</a-option>
+                  <a-option value="COUNT">计数 COUNT</a-option>
+                  <a-option value="COUNT_DISTINCT">去重计数 COUNT DISTINCT</a-option>
+                  <a-option value="MAX">最大值 MAX</a-option>
+                  <a-option value="MIN">最小值 MIN</a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="目标字段" required>
+                <a-select v-model="adHocForm.field" allow-create placeholder="选择或输入主表列名">
+                  <a-option v-for="d in currentDimensions" :key="d.dim_code" :value="d.dim_code">
+                    {{ d.dim_name || d.dim_code }} ({{ d.dim_code }})
                   </a-option>
                 </a-select>
-              </div>
-              <a-table
-                :data="computedDetailRows"
-                :pagination="{ pageSize: 20 }"
-                size="small"
-                :bordered="{ wrapper: true, cell: false }"
-                :scroll="{ x: 'max-content', y: 480 }"
-              >
-                <template #columns>
-                  <a-table-column
-                    v-for="col in detailTableKeys"
-                    :key="col"
-                    :title="detailColTitle(col)"
-                    :data-index="col"
-                    :sortable="{ sortDirections: ['ascend', 'descend'] }"
-                  >
-                    <template #cell="{ record }">
-                      <template v-if="col.endsWith('_growth_rate')">
-                        <a-tag
-                          v-if="record[col] !== null && record[col] !== undefined"
-                          size="small"
-                          :color="Number(record[col]) >= 0 ? 'green' : 'red'"
-                          bordered
-                        >
-                          {{ Number(record[col]) >= 0 ? '+' : '' }}{{ (Number(record[col]) * 100).toFixed(2) }}%
-                          {{ Number(record[col]) >= 0 ? '▲' : '▼' }}
-                        </a-tag>
-                        <span v-else>-</span>
-                      </template>
-                      <a-tag v-else-if="col === '_calc_rank'" size="small" color="arcoblue" bordered>
-                        #{{ record[col] }}
-                      </a-tag>
-                      <span v-else-if="col === '_calc_share'" style="font-weight: 600; color: #722ed1">
-                        {{ record[col] }}%
-                      </span>
-                      <span v-else-if="typeof record[col] === 'number'" style="font-variant-numeric: tabular-nums">
-                        {{ formatNum(record[col]) }}
-                      </span>
-                      <span v-else>{{ record[col] ?? '-' }}</span>
-                    </template>
-                  </a-table-column>
-                </template>
-              </a-table>
-            </a-tab-pane>
+              </a-form-item>
+            </a-col>
+          </a-row>
+        </template>
+      </a-form>
+    </a-modal>
 
-            <!-- 3. 多维图表（柱状 / 多系列折线 / 环形占比 / 双轴组合 + 导出 PNG） -->
-            <a-tab-pane key="chart" title="多维图表">
-              <div v-if="chartSeries.length" class="chart-panel">
-                <div class="pivot-toolbar">
-                  <a-radio-group v-model="chartKind" type="button" size="mini">
-                    <a-radio value="bar">柱状图</a-radio>
-                    <a-radio value="line">多系列折线</a-radio>
-                    <a-radio value="donut">环形占比</a-radio>
-                    <a-radio value="combo">柱折组合</a-radio>
-                  </a-radio-group>
-                  <a-space size="small">
-                    <a-select v-model="activeVisualMetric" size="mini" style="width: 140px">
-                      <a-option v-for="m in numericColumns" :key="m" :value="m">
-                        主指标：{{ metricNameMap[m] || m }}
-                      </a-option>
-                    </a-select>
-                    <a-button size="mini" type="outline" @click="exportChartPng">导出 PNG</a-button>
-                  </a-space>
-                </div>
-
-                <!-- 1) 柱状图 -->
-                <div v-if="chartKind === 'bar'" class="mini-bar-chart">
-                  <div
-                    v-for="(item, idx) in chartSeries"
-                    :key="idx"
-                    class="mini-bar-row clickable-bar"
-                    title="点击按首个维度值下钻"
-                    @click="drillIntoValue(item.primaryVal)"
-                  >
-                    <div class="mini-bar-label" :title="item.label">{{ item.label }}</div>
-                    <div class="mini-bar-track">
-                      <div class="mini-bar-fill" :style="{ width: `${item.pct}%` }" />
-                    </div>
-                    <div class="mini-bar-val">{{ formatNum(item.raw) }}</div>
-                  </div>
-                </div>
-
-                <!-- 2) 多系列 SVG 趋势折线图 -->
-                <div v-else-if="chartKind === 'line'" class="svg-line-wrap">
-                  <div v-if="multiSeriesChart.series.length > 1" class="chart-legend">
-                    <span v-for="s in multiSeriesChart.series" :key="s.name" class="legend-item">
-                      <span class="legend-dot" :style="{ background: s.color }" />
-                      {{ s.name }}
-                    </span>
-                  </div>
-                  <svg ref="activeChartSvg" viewBox="0 0 760 250" class="line-svg" xmlns="http://www.w3.org/2000/svg">
-                    <line v-for="y in [26, 82, 138, 195]" :key="y" x1="48" :y1="y" x2="736" :y2="y" stroke="#e5e6eb" stroke-dasharray="3 3" />
-                    <g v-for="s in multiSeriesChart.series" :key="s.name">
-                      <path v-if="multiSeriesChart.series.length === 1" :d="s.areaPath" fill="rgba(22, 93, 255, 0.10)" />
-                      <path :d="s.path" fill="none" :stroke="s.color" stroke-width="2.4" stroke-linejoin="round" />
-                      <circle v-for="(pt, idx) in s.points" :key="idx" :cx="pt.x" :cy="pt.y" r="3.8" fill="#ffffff" :stroke="s.color" stroke-width="2">
-                        <title>{{ s.name }} · {{ pt.xLabel }}: {{ formatNum(pt.raw) }}</title>
-                      </circle>
-                    </g>
-                    <g v-for="(xl, idx) in multiSeriesChart.xLabels" :key="`xl-${idx}`">
-                      <text
-                        v-if="multiSeriesChart.xLabels.length <= 14 || idx % Math.ceil(multiSeriesChart.xLabels.length / 8) === 0"
-                        :x="xl.x"
-                        y="222"
-                        text-anchor="middle"
-                        font-size="10"
-                        fill="#86909c"
-                      >
-                        {{ xl.shortLabel }}
-                      </text>
-                    </g>
-                  </svg>
-                </div>
-
-                <!-- 3) SVG 环形占比图 (Donut) -->
-                <div v-else-if="chartKind === 'donut'" class="donut-layout">
-                  <svg ref="activeChartSvg" viewBox="0 0 260 260" class="donut-svg" xmlns="http://www.w3.org/2000/svg">
-                    <circle
-                      v-for="(seg, idx) in donutSegments"
-                      :key="idx"
-                      cx="130"
-                      cy="130"
-                      r="92"
-                      fill="none"
-                      :stroke="seg.color"
-                      stroke-width="34"
-                      :stroke-dasharray="`${seg.dash} ${seg.gap}`"
-                      :stroke-dashoffset="seg.offset"
-                      transform="rotate(-90 130 130)"
-                    >
-                      <title>{{ seg.label }}: {{ formatNum(seg.raw) }} ({{ seg.pct }}%)</title>
-                    </circle>
-                    <text x="130" y="124" text-anchor="middle" font-size="11" fill="#86909c">总计</text>
-                    <text x="130" y="146" text-anchor="middle" font-size="16" font-weight="700" fill="#1d2129">
-                      {{ formatNum(donutTotal) }}
-                    </text>
-                  </svg>
-                  <div class="donut-legend">
-                    <div v-for="(seg, idx) in donutSegments" :key="idx" class="donut-legend-row">
-                      <span class="legend-dot" :style="{ background: seg.color }" />
-                      <span class="dl-name" :title="seg.label">{{ seg.label }}</span>
-                      <span class="dl-pct">{{ seg.pct }}%</span>
-                      <span class="dl-val">{{ formatNum(seg.raw) }}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 4) SVG 双轴柱折组合图 (Combo) -->
-                <div v-else class="svg-line-wrap">
-                  <div class="chart-legend">
-                    <span class="legend-item">
-                      <span class="legend-dot" style="background: #165dff" />
-                      柱状：{{ metricNameMap[comboChart.barMetric] || comboChart.barMetric }}
-                    </span>
-                    <span v-if="comboChart.lineMetric" class="legend-item">
-                      <span class="legend-dot" style="background: #ff7d00" />
-                      折线：{{ metricNameMap[comboChart.lineMetric] || comboChart.lineMetric }}
-                    </span>
-                  </div>
-                  <svg ref="activeChartSvg" viewBox="0 0 760 250" class="line-svg" xmlns="http://www.w3.org/2000/svg">
-                    <line v-for="y in [26, 82, 138, 195]" :key="y" x1="48" :y1="y" x2="736" :y2="y" stroke="#e5e6eb" stroke-dasharray="3 3" />
-                    <g v-for="(b, idx) in comboChart.bars" :key="`cb-${idx}`">
-                      <rect :x="b.x - b.w / 2" :y="b.y" :width="b.w" :height="b.h" rx="4" fill="rgba(22, 93, 255, 0.72)">
-                        <title>{{ b.label }} · {{ comboChart.barMetric }}: {{ formatNum(b.raw) }}</title>
-                      </rect>
-                      <text :x="b.x" y="220" text-anchor="middle" font-size="10" fill="#86909c">{{ b.shortLabel }}</text>
-                    </g>
-                    <path v-if="comboChart.linePath" :d="comboChart.linePath" fill="none" stroke="#ff7d00" stroke-width="2.5" />
-                    <circle
-                      v-for="(pt, idx) in comboChart.linePoints"
-                      :key="`cp-${idx}`"
-                      :cx="pt.x"
-                      :cy="pt.y"
-                      r="4"
-                      fill="#ffffff"
-                      stroke="#ff7d00"
-                      stroke-width="2"
-                    >
-                      <title>{{ pt.label }} · {{ comboChart.lineMetric }}: {{ formatNum(pt.raw) }}</title>
-                    </circle>
-                  </svg>
-                </div>
-              </div>
-              <a-empty v-else description="当前查询结果无数值指标列可绘图" />
-            </a-tab-pane>
-
-            <!-- 4. 编译 SQL 诊断 -->
-            <a-tab-pane key="sql" title="编译 SQL 诊断">
-              <div style="display: flex; justify-content: flex-end; margin-bottom: 8px">
-                <a-button size="mini" @click="copyCompiledSql">复制 SQL</a-button>
-              </div>
-              <div class="dmp-code-block">{{ queryMeta?.compiledSql || '-- 点击「执行分析」查看编译后的语义 SQL' }}</div>
-            </a-tab-pane>
-          </a-tabs>
-        </div>
-      </div>
-    </div>
-
-    <!-- 模式二：即席 SQL 查询（左侧库表树 + ${参数}动态模板 + 一键可视化 + 历史） -->
-    <div v-else class="sql-layout">
-      <div class="dmp-card sql-sidebar">
-        <div class="sidebar-section-label">目标数据源</div>
-        <a-select v-model="sqlDsCode" size="small" style="width: 100%; margin-bottom: 10px" @change="loadSqlSchemaTables">
-          <a-option v-for="ds in datasources" :key="ds.code" :value="ds.code">
-            {{ ds.name }} ({{ ds.code }})
-          </a-option>
-        </a-select>
-        <a-input-search v-model="sqlTableKeyword" size="mini" placeholder="过滤物理表..." allow-clear style="margin-bottom: 8px" />
-
-        <div class="sql-table-tree">
-          <div v-for="tb in filteredSqlTables" :key="tb" class="sql-tree-node">
-            <div class="sql-tree-head" @click="toggleSqlTableExpand(tb)">
-              <span class="sql-tb-name" :title="tb">{{ expandedSqlTable === tb ? '▾' : '▸' }} {{ tb }}</span>
-              <button type="button" class="mini-chip-btn" title="插入表名" @click.stop="insertSqlToken(tb)">插</button>
-            </div>
-            <div v-if="expandedSqlTable === tb" class="sql-tree-cols">
-              <div v-for="c in (sqlTableColsMap[tb] || [])" :key="c.name" class="sql-col-item" @click="insertSqlToken(c.name)">
-                <span>{{ c.name }}</span>
-                <span class="sql-col-type">{{ c.type }}</span>
-              </div>
-            </div>
-          </div>
-          <a-empty v-if="!filteredSqlTables.length" description="暂无物理表" />
-        </div>
-      </div>
-
-      <div class="sql-main">
-        <div class="dmp-card" style="padding: 14px 16px">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; flex-wrap: wrap; gap: 8px">
-            <span style="font-size: 12.5px; font-weight: 600">只读 SQL 编辑器（支持 <code>${param}</code> 动态参数模板）</span>
-            <a-space size="mini" wrap>
-              <a-button size="mini" @click="sqlText = `SELECT region_name, SUM(pay_amount) AS gmv, SUM(paid_order_cnt) AS orders\nFROM dws.dws_trade_order_1d\nWHERE pay_date >= DATE '\${start_date}'\nGROUP BY 1 ORDER BY gmv DESC`">
-                示例：参数化模板
-              </a-button>
-              <a-button size="mini" @click="sqlText = 'SELECT * FROM dws.dws_trade_order_1d ORDER BY pay_date DESC LIMIT 50'">
-                示例：DWS 汇总
-              </a-button>
-              <a-button size="mini" @click="sqlText = 'SELECT * FROM dwd.dwd_trade_order_detail'">
-                示例：无 LIMIT 护栏
-              </a-button>
-            </a-space>
-          </div>
-
-          <!-- 自动识别的 SQL 动态参数输入框 -->
-          <div v-if="detectedSqlParams.length" class="sql-params-bar">
-            <span style="font-size: 12px; font-weight: 600; color: #165dff">参数模板：</span>
-            <span v-for="p in detectedSqlParams" :key="p" class="ctrl-item">
-              <code style="font-size: 11.5px">${{ '{' + p + '}' }}</code>
-              <a-input v-model="sqlParamValues[p]" size="mini" style="width: 120px" :placeholder="`输入 ${p}`" />
-            </span>
-          </div>
-
+    <!-- 画布计算字段一键沉淀为正式指标弹窗（P1） -->
+    <a-modal
+      v-model:visible="promoteModalVisible"
+      title="沉淀为正式语义指标"
+      ok-text="发布并替换画布字段"
+      :ok-loading="promoteSaving"
+      @ok="confirmPromoteAdHocMetric"
+    >
+      <a-alert type="info" style="margin-bottom: 12px">
+        沉淀后将发布至当前语义模型（<code>{{ olap.modelCode }}</code>）并自动写入指标血缘，所有看板与分析均可直接复用。
+      </a-alert>
+      <a-form :model="promoteForm" layout="vertical" size="small">
+        <a-row :gutter="10">
+          <a-col :span="12">
+            <a-form-item label="正式指标编码" required>
+              <a-input v-model="promoteForm.metricCode" placeholder="如 aov_per_order" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
+            <a-form-item label="正式指标名称" required>
+              <a-input v-model="promoteForm.metricName" placeholder="如 客单价" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+        <a-row :gutter="10">
+          <a-col :span="12">
+            <a-form-item label="指标类型" required>
+              <a-select v-model="promoteForm.metricType">
+                <a-option value="COMPOSITE">COMPOSITE · 复合指标</a-option>
+                <a-option value="DERIVED">DERIVED · 派生指标</a-option>
+                <a-option value="ATOMIC">ATOMIC · 原子指标</a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
+            <a-form-item label="显示单位">
+              <a-input v-model="promoteForm.unit" placeholder="元 / 笔 / %" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+        <a-form-item label="正式指标公式（支持 {{metric_code}} 符号依赖）" required>
           <a-textarea
-            v-model="sqlText"
-            :auto-size="{ minRows: 5, maxRows: 10 }"
-            placeholder="输入只读 SELECT / WITH / SHOW 语句，按 Cmd/Ctrl + Enter 执行..."
+            v-model="promoteForm.formulaExpr"
+            :auto-size="{ minRows: 2, maxRows: 4 }"
             style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace"
-            @keydown="onSqlKeydown"
           />
-        </div>
+        </a-form-item>
+        <a-form-item label="业务口径说明">
+          <a-textarea
+            v-model="promoteForm.bizCaliber"
+            :auto-size="{ minRows: 2, maxRows: 3 }"
+            placeholder="描述该指标的业务定义与使用场景"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
 
-        <div class="dmp-card" style="padding: 14px 16px">
-          <a-tabs v-model:active-key="sqlResultTab" type="rounded" size="small">
-            <a-tab-pane key="result" :title="`查询结果 (${sqlRows.length})`">
-              <div v-if="sqlRows.length" style="margin-bottom: 8px; display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--dmp-text-secondary)">
-                <span>共返回 {{ sqlRows.length }} 条记录</span>
-                <a-tag v-if="sqlAutoLimited" size="small" color="orange" bordered>
-                  已自动附加 LIMIT {{ sqlAppliedLimit }} 安全护栏
-                </a-tag>
-              </div>
-              <a-table
-                :data="sqlRows"
-                :columns="sqlColumns"
-                :pagination="{ pageSize: 20 }"
-                size="small"
-                :bordered="{ wrapper: true, cell: false }"
-                :scroll="{ x: 'max-content', y: 460 }"
-              />
-            </a-tab-pane>
-
-            <a-tab-pane key="viz" title="透视与多维图表">
-              <div v-if="sqlRows.length && sqlNumCols.length">
-                <div class="pivot-toolbar">
-                  <a-space size="small" wrap>
-                    <a-radio-group v-model="sqlVizType" type="button" size="mini">
-                      <a-radio value="bar">柱状图</a-radio>
-                      <a-radio value="line">折线图</a-radio>
-                      <a-radio value="donut">环形占比</a-radio>
-                      <a-radio value="pivot">交叉透视</a-radio>
-                    </a-radio-group>
-                    <a-select v-model="sqlVizDim" size="mini" style="width: 128px" placeholder="行/X轴维度">
-                      <a-option v-for="c in sqlDimCols" :key="c" :value="c">维度：{{ c }}</a-option>
-                    </a-select>
-                    <a-select
-                      v-if="sqlVizType === 'pivot'"
-                      v-model="sqlVizColDims"
-                      size="mini"
-                      multiple
-                      allow-clear
-                      :max-tag-count="2"
-                      style="min-width: 150px; max-width: 260px"
-                      placeholder="透视列(支持多列)"
-                    >
-                      <a-option v-for="c in sqlDimCols.filter(x => x !== sqlVizDim)" :key="c" :value="c">列：{{ c }}</a-option>
-                    </a-select>
-                    <a-select v-model="sqlVizNum" size="mini" style="width: 132px" placeholder="指标列">
-                      <a-option v-for="c in sqlNumCols" :key="c" :value="c">指标：{{ c }}</a-option>
-                    </a-select>
-                  </a-space>
-                </div>
-
-                <div v-if="sqlVizType === 'bar'" class="mini-bar-chart">
-                  <div v-for="(b, idx) in sqlChartBars" :key="idx" class="mini-bar-row">
-                    <div class="mini-bar-label" :title="b.label">{{ b.label }}</div>
-                    <div class="mini-bar-track"><div class="mini-bar-fill" :style="{ width: `${b.pct}%` }" /></div>
-                    <div class="mini-bar-val">{{ formatNum(b.raw) }}</div>
-                  </div>
-                </div>
-
-                <div v-else-if="sqlVizType === 'line'" class="svg-line-wrap">
-                  <svg viewBox="0 0 760 250" class="line-svg" xmlns="http://www.w3.org/2000/svg">
-                    <line v-for="y in [26, 82, 138, 195]" :key="y" x1="48" :y1="y" x2="736" :y2="y" stroke="#e5e6eb" stroke-dasharray="3 3" />
-                    <path v-if="sqlLineData.areaPath" :d="sqlLineData.areaPath" fill="rgba(22, 93, 255, 0.10)" />
-                    <path v-if="sqlLineData.path" :d="sqlLineData.path" fill="none" stroke="#165dff" stroke-width="2.4" stroke-linejoin="round" />
-                    <circle v-for="(pt, idx) in sqlLineData.points" :key="idx" :cx="pt.x" :cy="pt.y" r="3.8" fill="#ffffff" stroke="#165dff" stroke-width="2">
-                      <title>{{ pt.label }}: {{ formatNum(pt.raw) }}</title>
-                    </circle>
-                    <g v-for="(pt, idx) in sqlLineData.points" :key="'sxl-' + idx">
-                      <text
-                        v-if="sqlLineData.points.length <= 14 || idx % Math.ceil(sqlLineData.points.length / 8) === 0"
-                        :x="pt.x" y="222" text-anchor="middle" font-size="10" fill="#86909c"
-                      >{{ pt.shortLabel }}</text>
-                    </g>
-                  </svg>
-                </div>
-
-                <div v-else-if="sqlVizType === 'donut'" class="donut-layout">
-                  <svg viewBox="0 0 260 260" class="donut-svg" xmlns="http://www.w3.org/2000/svg">
-                    <circle
-                      v-for="(seg, idx) in sqlDonutData.segments"
-                      :key="idx"
-                      cx="130" cy="130" r="92" fill="none"
-                      :stroke="seg.color" stroke-width="34"
-                      :stroke-dasharray="`${seg.dash} ${seg.gap}`"
-                      :stroke-dashoffset="seg.offset"
-                      transform="rotate(-90 130 130)"
-                    >
-                      <title>{{ seg.label }}: {{ formatNum(seg.raw) }} ({{ seg.pct }}%)</title>
-                    </circle>
-                    <text x="130" y="124" text-anchor="middle" font-size="11" fill="#86909c">总计</text>
-                    <text x="130" y="146" text-anchor="middle" font-size="16" font-weight="700" fill="#1d2129">
-                      {{ formatNum(sqlDonutData.total) }}
-                    </text>
-                  </svg>
-                  <div class="donut-legend">
-                    <div v-for="(seg, idx) in sqlDonutData.segments" :key="idx" class="donut-legend-row">
-                      <span class="legend-dot" :style="{ background: seg.color }" />
-                      <span class="dl-name" :title="seg.label">{{ seg.label }}</span>
-                      <span class="dl-pct">{{ seg.pct }}%</span>
-                      <span class="dl-val">{{ formatNum(seg.raw) }}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div v-else class="pivot-table-scroll">
-                  <div v-if="sqlPivotData?.truncatedCols" style="padding: 6px 10px; font-size: 12px; color: #ff7d00">
-                    列组合过多，已截断至前 120 列（共 {{ sqlPivotData.totalColCount }} 列）
-                  </div>
-                  <table v-if="sqlPivotData" class="pivot-table">
-                    <thead>
-                      <tr v-for="(hRow, lvlIdx) in sqlPivotData.colHeaderRows" :key="'shr_' + lvlIdx">
-                        <th v-if="lvlIdx === 0" class="pivot-corner" :rowspan="sqlPivotData.colHeaderRows.length">
-                          {{ sqlPivotData.rowDim }} \ {{ sqlPivotData.colDim || sqlPivotData.numCol }}
-                        </th>
-                        <th
-                          v-for="(cell, cIdx) in hRow"
-                          :key="`shc_${lvlIdx}_${cIdx}`"
-                          :colspan="cell.span"
-                          style="text-align: center"
-                        >
-                          {{ cell.label }}
-                        </th>
-                        <th v-if="lvlIdx === 0" class="pivot-total-col" :rowspan="sqlPivotData.colHeaderRows.length" style="text-align: center">
-                          行汇总
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr v-for="rk in sqlPivotData.rowKeys" :key="rk">
-                        <td class="pivot-row-head">{{ rk }}</td>
-                        <td v-for="ck in sqlPivotData.colKeys" :key="ck" class="pivot-cell">
-                          {{ formatNum(sqlPivotData.matrix[rk]?.[ck]) }}
-                        </td>
-                        <td class="pivot-total-cell">{{ formatNum(sqlPivotData.rowTotals[rk]) }}</td>
-                      </tr>
-                    </tbody>
-                    <tfoot>
-                      <tr>
-                        <td class="pivot-row-head">列汇总</td>
-                        <td v-for="ck in sqlPivotData.colKeys" :key="ck" class="pivot-total-cell">
-                          {{ formatNum(sqlPivotData.colTotals[ck]) }}
-                        </td>
-                        <td class="pivot-grand-total">{{ formatNum(sqlPivotData.grandTotal) }}</td>
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-              </div>
-              <a-empty v-else description="请先执行包含至少 1 个数值列的 SQL 查询以生成透视表或图表" />
-            </a-tab-pane>
-
-            <a-tab-pane key="history" :title="`查询历史 (${sqlHistory.length})`">
-              <a-table :data="sqlHistory" :pagination="false" size="small" :bordered="{ wrapper: true, cell: false }">
-                <template #columns>
-                  <a-table-column title="时间" data-index="time" :width="145" />
-                  <a-table-column title="数据源" data-index="dsCode" :width="135" />
-                  <a-table-column title="SQL 语句" data-index="sql" ellipsis tooltip />
-                  <a-table-column title="行数 / 耗时" :width="115">
-                    <template #cell="{ record }">{{ record.rowCount }} 行 · {{ record.durationMs }}ms</template>
-                  </a-table-column>
-                  <a-table-column title="操作" :width="90">
-                    <template #cell="{ record }">
-                      <a-button size="mini" type="outline" @click="replayHistory(record)">重跑</a-button>
-                    </template>
-                  </a-table-column>
-                </template>
-              </a-table>
-            </a-tab-pane>
-          </a-tabs>
-        </div>
-      </div>
-    </div>
-
-    <!-- 保存为数据应用弹窗 -->
-    <a-modal v-model:visible="saveModalVisible" title="保存为数据应用卡片" ok-text="保存并发布" @ok="confirmSaveApp">
+    <!-- 保存为草稿应用弹窗 -->
+    <a-modal v-model:visible="saveModalVisible" title="保存为数据应用草稿" ok-text="保存草稿" @ok="confirmSaveApp">
       <a-form :model="saveForm" layout="vertical" size="small">
         <a-form-item label="应用名称" required>
           <a-input v-model="saveForm.name" placeholder="例如：华东区渠道成交交叉分析" />
@@ -1041,49 +971,104 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <!-- 发布为只读查询报表弹窗（双态分享 - 发布态） -->
+    <a-modal
+      v-model:visible="publishModalVisible"
+      title="发布为只读查询报表（唯一权威版本）"
+      ok-text="发布并复制链接"
+      @ok="confirmPublishReport"
+    >
+      <a-alert type="info" style="margin-bottom: 12px">
+        发布后全局仅维护一份权威配置；接收者打开链接进入纯净只读视图，数据严格按查看者自身 RLS/CLS 权限自动隔离。
+      </a-alert>
+      <a-form :model="publishForm" layout="vertical" size="small">
+        <a-form-item label="报表标题" required>
+          <a-input v-model="publishForm.name" placeholder="例如：全国大区渠道营收查询大表" />
+        </a-form-item>
+        <a-form-item label="业务口径说明">
+          <a-textarea v-model="publishForm.description" :auto-size="{ minRows: 2, maxRows: 3 }" placeholder="展示在只读报表顶部的说明文案" />
+        </a-form-item>
+        <a-form-item label="对查看者开放的筛选维度（默认已含日期范围）">
+          <a-checkbox-group v-model="publishForm.exposedFilters">
+            <a-checkbox v-for="d in currentDimensions" :key="d.dim_code" :value="d.dim_code">
+              {{ d.dim_name || d.dim_code }}
+            </a-checkbox>
+          </a-checkbox-group>
+        </a-form-item>
+        <a-form-item label="查看者交互权限">
+          <a-space size="large">
+            <a-checkbox v-model="publishForm.allowExport">允许导出 Excel / CSV</a-checkbox>
+            <a-checkbox v-model="publishForm.allowDrillthrough">允许底部分屏穿透明细</a-checkbox>
+          </a-space>
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { Message } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 import {
+  buildFilterTree,
   buildMetricQueryPayload,
-  saveDataApp,
+  saveDataAppRemote,
+  type AdHocMetricSpec,
+  type FilterOperator,
   type SavedDataApp,
+  type TableCalcSpec,
 } from '../utils/dataAppsStore';
+import OlapShelfBar from '../components/olap/OlapShelfBar.vue';
+import OlapPivotTable, {
+  type CellContextActionType,
+  type CellDrillthroughPayload,
+} from '../components/olap/OlapPivotTable.vue';
+import OlapChartPanel from '../components/olap/OlapChartPanel.vue';
+import SqlAdhocPanel from '../components/olap/SqlAdhocPanel.vue';
+import {
+  buildNestedColHeaderRows,
+  DATE_PRESET_LABELS,
+  formatMetricHeaderLabel,
+  formatMetricValue,
+  inferDefaultMetricFormat,
+  parseHierarchyList,
+  sortColTuples,
+  type DrillStep,
+  type MetricFormatConfig,
+  type OlapChartKind,
+  type PivotDataModel,
+  type PublishOptions,
+  type UiFilterItem,
+  type UiHavingItem,
+} from '../components/olap/olapTypes';
 
-interface UiFilterItem {
-  dim: string;
-  value: string;
-  values: string[];
-}
-
-interface UiHavingItem {
-  metric: string;
-  op: string;
-  value: number | undefined;
-}
-
-interface SqlHistoryItem {
-  time: string;
-  dsCode: string;
-  sql: string;
-  rowCount: number;
-  durationMs: number;
-}
-
-const SQL_HISTORY_KEY = 'mini-dmp-sql-history-v1';
-const SERIES_COLORS = ['#165dff', '#0fc6c2', '#722ed1', '#ff7d00', '#00b42a', '#f53f3f'];
+const MAX_PIVOT_COLS = 120;
+const MAX_UNDO_STACK = 30;
 
 const props = defineProps<{ initialApp?: SavedDataApp | null; allowHashRestore?: boolean }>();
 const emit = defineEmits<{ (e: 'navigate', menu: string): void; (e: 'mode-change', mode: 'olap' | 'sql'): void }>();
 
 const mode = ref<'olap' | 'sql'>('olap');
 watch(mode, (val) => emit('mode-change', val));
+
+// 双态分享：发布态只读报表状态
+const isReadOnlyReport = ref(false);
+const currentAppId = ref('');
+const currentShortCode = ref('');
+const forkNotice = ref('');
+const reportMeta = reactive({ name: '', description: '' });
+const publishOptions = reactive<PublishOptions>({
+  exposedFilters: [],
+  allowExport: true,
+  allowDrillthrough: true,
+});
+
 const sidebarCollapsed = ref(false);
 const shelfCollapsed = ref(false);
+const vizRailCollapsed = ref(false);
+const debugDrawerVisible = ref(false);
 const autoQuery = ref(true);
 const datasets = ref<any[]>([]);
 const datasources = ref<any[]>([]);
@@ -1091,18 +1076,16 @@ const loading = ref(false);
 const exportingStream = ref(false);
 const queryRows = ref<any[]>([]);
 const queryMeta = ref<any>(null);
-const resultTab = ref<'pivot' | 'table' | 'chart' | 'sql'>('pivot');
-const chartKind = ref<'bar' | 'line' | 'donut' | 'combo'>('bar');
+const resultTab = ref<'pivot' | 'table' | 'chart'>('pivot');
+const chartKind = ref<OlapChartKind>('bar');
 const tableCalcMode = ref<'none' | 'rank' | 'running' | 'share'>('none');
-const pivotHeatmap = ref(true);
-const pivotShowPct = ref(false);
-const pivotRowLayout = ref<'tree' | 'tabular'>('tree');
+const pivotTrueTotals = ref(true);
 const activeVisualMetric = ref<string>('');
-const pivotSelectedMetrics = ref<string[]>(['pay_amount', 'paid_order_cnt']);
-const collapsedPivotGroups = reactive<Record<string, boolean>>({});
-const activeChartSvg = ref<SVGSVGElement | null>(null);
 const simRole = ref('');
 const simRegion = ref('华东区');
+
+const sqlPanelRef = ref<InstanceType<typeof SqlAdhocPanel> | null>(null);
+const sqlPanelState = reactive({ loading: false, hasRows: false });
 
 // Drag & Drop state
 const dragState = reactive<{ kind: 'dim' | 'metric' | ''; code: string; from: string; fromIdx: number }>({
@@ -1114,17 +1097,21 @@ const dragState = reactive<{ kind: 'dim' | 'metric' | ''; code: string; from: st
 const dragOverZone = ref('');
 
 const dimCandidates = reactive<Record<string, string[]>>({});
-const drillStack = ref<Array<{ dim: string; val: string; prevRowDims: string[] }>>([]);
+const drillStack = ref<DrillStep[]>([]);
 
 const olap = reactive({
   modelCode: 'sm_trade_order',
   rowDims: ['region_name'] as string[],
   colDims: ['channel'] as string[],
   metrics: ['pay_amount', 'paid_order_cnt'] as string[],
+  adHocMetrics: [] as AdHocMetricSpec[],
+  metricFormats: {} as Record<string, MetricFormatConfig>,
   filters: [] as UiFilterItem[],
+  filterLogic: 'AND' as 'AND' | 'OR',
   having: [] as UiHavingItem[],
   startDate: '2026-11-01',
   endDate: '2026-11-30',
+  dateRangePreset: '' as string,
   timeGranularity: '' as string | undefined,
   compareType: '' as string | undefined,
   orderBy: '' as string | undefined,
@@ -1133,31 +1120,111 @@ const olap = reactive({
   useCache: true,
 });
 
-// SQL mode state
-const sqlDsCode = ref('ds_local_duckdb');
-const sqlText = ref("SELECT region_name, SUM(pay_amount) AS gmv, SUM(paid_order_cnt) AS orders\nFROM dws.dws_trade_order_1d\nWHERE pay_date >= DATE '${start_date}'\nGROUP BY 1 ORDER BY gmv DESC");
-const sqlParamValues = reactive<Record<string, string>>({ start_date: '2026-11-01' });
-const sqlRows = ref<any[]>([]);
-const sqlLoading = ref(false);
-const sqlAutoLimited = ref(false);
-const sqlAppliedLimit = ref<number | null>(null);
-const sqlResultTab = ref('result');
-const sqlVizType = ref<'bar' | 'line' | 'donut' | 'pivot'>('bar');
-const sqlVizDim = ref('');
-const sqlVizColDims = ref<string[]>([]);
-const sqlVizNum = ref('');
-const sqlTables = ref<string[]>([]);
-const sqlTableKeyword = ref('');
-const expandedSqlTable = ref('');
-const sqlTableColsMap = reactive<Record<string, Array<{ name: string; type: string }>>>({});
-const sqlHistory = ref<SqlHistoryItem[]>(loadSqlHistory());
+// Undo / Redo snapshot stack
+const undoStack = ref<string[]>([]);
+const redoStack = ref<string[]>([]);
+let isRestoringSnapshot = false;
 
-// Save modal
+function captureOlapSnapshot(): string {
+  return JSON.stringify({
+    modelCode: olap.modelCode,
+    rowDims: olap.rowDims,
+    colDims: olap.colDims,
+    metrics: olap.metrics,
+    adHocMetrics: olap.adHocMetrics,
+    metricFormats: olap.metricFormats,
+    filters: olap.filters,
+    filterLogic: olap.filterLogic,
+    having: olap.having,
+    startDate: olap.startDate,
+    endDate: olap.endDate,
+    dateRangePreset: olap.dateRangePreset,
+    timeGranularity: olap.timeGranularity || '',
+    compareType: olap.compareType || '',
+    orderBy: olap.orderBy || '',
+    orderDir: olap.orderDir,
+    limit: olap.limit,
+    drillStack: drillStack.value,
+  });
+}
+
+function pushUndoSnapshot() {
+  if (isRestoringSnapshot) return;
+  const snap = captureOlapSnapshot();
+  if (undoStack.value.length && undoStack.value[undoStack.value.length - 1] === snap) return;
+  undoStack.value.push(snap);
+  if (undoStack.value.length > MAX_UNDO_STACK) undoStack.value.shift();
+  redoStack.value = [];
+}
+
+function applySnapshot(raw: string) {
+  try {
+    isRestoringSnapshot = true;
+    const s = JSON.parse(raw);
+    olap.modelCode = s.modelCode;
+    olap.rowDims = [...(s.rowDims || [])];
+    olap.colDims = [...(s.colDims || [])];
+    olap.metrics = [...(s.metrics || [])];
+    olap.adHocMetrics = [...(s.adHocMetrics || [])];
+    olap.metricFormats = s.metricFormats ? JSON.parse(JSON.stringify(s.metricFormats)) : {};
+    olap.filters = (s.filters || []).map((f: any) => restoreUiFilterItem(f));
+    olap.filterLogic = s.filterLogic === 'OR' ? 'OR' : 'AND';
+    olap.having = (s.having || []).map((h: any) => ({ ...h }));
+    olap.startDate = s.startDate || '';
+    olap.endDate = s.endDate || '';
+    olap.dateRangePreset = s.dateRangePreset || '';
+    olap.timeGranularity = s.timeGranularity || '';
+    olap.compareType = s.compareType || '';
+    olap.orderBy = s.orderBy || '';
+    olap.orderDir = s.orderDir || 'DESC';
+    olap.limit = s.limit || 500;
+    drillStack.value = [...(s.drillStack || [])];
+  } finally {
+    isRestoringSnapshot = false;
+  }
+  runOlapQuery();
+}
+
+function undoOlap() {
+  if (undoStack.value.length <= 1) return;
+  const current = undoStack.value.pop()!;
+  redoStack.value.push(current);
+  applySnapshot(undoStack.value[undoStack.value.length - 1]);
+}
+
+function redoOlap() {
+  if (!redoStack.value.length) return;
+  const next = redoStack.value.pop()!;
+  undoStack.value.push(next);
+  applySnapshot(next);
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (mode.value !== 'olap' || isReadOnlyReport.value) return;
+  const tag = (e.target as HTMLElement)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redoOlap();
+    else undoOlap();
+  }
+}
+
+// Save & Publish modals
 const saveModalVisible = ref(false);
 const saveForm = reactive({
   name: '',
   description: '',
   chartType: 'pivot' as 'pivot' | 'bar' | 'line' | 'table',
+});
+
+const publishModalVisible = ref(false);
+const publishForm = reactive({
+  name: '',
+  description: '',
+  exposedFilters: [] as string[],
+  allowExport: true,
+  allowDrillthrough: true,
 });
 
 let autoTimer: number | null = null;
@@ -1222,8 +1289,59 @@ const currentDataset = computed(() =>
   datasets.value.find((d) => d.model_code === olap.modelCode) || datasets.value[0] || null
 );
 
+const fieldSearchKeyword = ref('');
 const currentDimensions = computed<any[]>(() => currentDataset.value?.dimensions || []);
 const currentMetrics = computed<any[]>(() => currentDataset.value?.metrics || []);
+
+const filteredDimensions = computed<any[]>(() => {
+  const kw = fieldSearchKeyword.value.trim().toLowerCase();
+  if (!kw) return currentDimensions.value;
+  return currentDimensions.value.filter(
+    (d) =>
+      String(d.dim_name || '').toLowerCase().includes(kw) ||
+      String(d.dim_code || '').toLowerCase().includes(kw) ||
+      String(d.folder || '').toLowerCase().includes(kw)
+  );
+});
+
+const collapsedDimFolders = reactive<Record<string, boolean>>({});
+function toggleDimFolder(folder: string) {
+  collapsedDimFolders[folder] = !collapsedDimFolders[folder];
+}
+
+const groupedDimensions = computed(() => {
+  const dims = filteredDimensions.value;
+  const hasFolders = dims.some((d) => String(d.folder || '').trim().length > 0);
+  if (!hasFolders) {
+    return { hasFolders: false, groups: [{ folder: '', dims }] };
+  }
+  const map = new Map<string, any[]>();
+  for (const d of dims) {
+    const folder = String(d.folder || '').trim() || '未分组';
+    if (!map.has(folder)) map.set(folder, []);
+    map.get(folder)!.push(d);
+  }
+  return {
+    hasFolders: true,
+    groups: Array.from(map.entries()).map(([folder, list]) => ({ folder, dims: list })),
+  };
+});
+
+const filteredMetrics = computed<any[]>(() => {
+  const kw = fieldSearchKeyword.value.trim().toLowerCase();
+  if (!kw) return currentMetrics.value;
+  return currentMetrics.value.filter(
+    (m) =>
+      String(m.metric_name || '').toLowerCase().includes(kw) ||
+      String(m.metric_code || '').toLowerCase().includes(kw)
+  );
+});
+
+const unusedDimensions = computed(() =>
+  currentDimensions.value.filter(
+    (d) => !olap.rowDims.includes(d.dim_code) && !olap.colDims.includes(d.dim_code)
+  )
+);
 
 const dimNameMap = computed<Record<string, string>>(() => {
   const m: Record<string, string> = {};
@@ -1234,72 +1352,64 @@ const dimNameMap = computed<Record<string, string>>(() => {
 const metricNameMap = computed<Record<string, string>>(() => {
   const m: Record<string, string> = {};
   for (const mt of currentMetrics.value) m[mt.metric_code] = mt.metric_name || mt.metric_code;
+  for (const am of olap.adHocMetrics) m[am.code] = am.label || am.code;
   return m;
 });
 
-const rawResultKeys = computed(() => (queryRows.value.length ? Object.keys(queryRows.value[0]) : []));
-
-// Table Calculations (Rank / Running Total / Share %)
-const computedDetailRows = computed(() => {
-  if (!queryRows.value.length || tableCalcMode.value === 'none' || !activeVisualMetric.value) {
-    return queryRows.value;
+const metricUnitMap = computed<Record<string, string>>(() => {
+  const m: Record<string, string> = {};
+  for (const mt of currentMetrics.value) {
+    if (mt.unit) m[mt.metric_code] = mt.unit;
   }
-  const mKey = activeVisualMetric.value;
-  const total = queryRows.value.reduce((s, r) => s + Number(r[mKey] || 0), 0);
-  const sortedVals = [...queryRows.value].map((r) => Number(r[mKey] || 0)).sort((a, b) => b - a);
-  let running = 0;
-  return queryRows.value.map((r) => {
-    const v = Number(r[mKey] || 0);
-    running += v;
-    if (tableCalcMode.value === 'rank') {
-      return { ...r, _calc_rank: sortedVals.indexOf(v) + 1 };
-    }
-    if (tableCalcMode.value === 'running') {
-      return { ...r, _calc_running: Math.round(running * 100) / 100 };
-    }
-    return { ...r, _calc_share: total === 0 ? '0.0' : ((v / total) * 100).toFixed(1) };
-  });
+  return m;
 });
 
-const detailTableKeys = computed(() => {
-  const base = rawResultKeys.value;
-  if (tableCalcMode.value === 'rank') return [...base, '_calc_rank'];
-  if (tableCalcMode.value === 'running') return [...base, '_calc_running'];
-  if (tableCalcMode.value === 'share') return [...base, '_calc_share'];
-  return base;
+// 合并元数据自动推断默认格式与用户列级独立覆盖配置
+const effectiveMetricFormats = computed<Record<string, MetricFormatConfig>>(() => {
+  const res: Record<string, MetricFormatConfig> = {};
+  for (const mt of currentMetrics.value) {
+    const def = inferDefaultMetricFormat(mt);
+    res[mt.metric_code] = olap.metricFormats[mt.metric_code]
+      ? { ...def, ...olap.metricFormats[mt.metric_code] }
+      : def;
+  }
+  for (const am of olap.adHocMetrics) {
+    const def = inferDefaultMetricFormat({ metric_code: am.code, metric_name: am.label });
+    res[am.code] = olap.metricFormats[am.code] ? { ...def, ...olap.metricFormats[am.code] } : def;
+  }
+  return res;
 });
 
-function detailColTitle(col: string) {
-  if (col === '_calc_rank') return '排名 (Rank)';
-  if (col === '_calc_running') return '累计求和';
-  if (col === '_calc_share') return '总计占比';
-  return metricNameMap.value[col] || dimNameMap.value[col] || col;
+function updateMetricFormat(code: string, patch: Partial<MetricFormatConfig>) {
+  const base = effectiveMetricFormats.value[code] || inferDefaultMetricFormat({ metric_code: code });
+  olap.metricFormats = {
+    ...olap.metricFormats,
+    [code]: { ...base, ...patch },
+  };
+  pushUndoSnapshot();
 }
 
-const sqlColumns = computed(() =>
-  sqlRows.value.length ? Object.keys(sqlRows.value[0]).map((k) => ({ title: k, dataIndex: k })) : []
+function resetMetricFormat(code: string) {
+  const next = { ...olap.metricFormats };
+  delete next[code];
+  olap.metricFormats = next;
+  pushUndoSnapshot();
+}
+
+function formatMetricByCode(val: any, code: string): string {
+  const cfg = effectiveMetricFormats.value[code];
+  return cfg ? formatMetricValue(val, cfg) : formatMetricValue(val);
+}
+
+// Viewer exposed filter helpers
+const viewerDatePresetLabel = computed(() =>
+  olap.dateRangePreset ? DATE_PRESET_LABELS[olap.dateRangePreset] || olap.dateRangePreset : ''
 );
 
-const filteredSqlTables = computed(() => {
-  const kw = sqlTableKeyword.value.trim().toLowerCase();
-  return kw ? sqlTables.value.filter((t) => t.toLowerCase().includes(kw)) : sqlTables.value;
-});
-
-// SQL dynamic ${param} parser
-const detectedSqlParams = computed(() => {
-  const matches = sqlText.value.matchAll(/\$\{([a-zA-Z0-9_]+)\}/g);
-  const set = new Set<string>();
-  for (const m of matches) {
-    set.add(m[1]);
-    if (sqlParamValues[m[1]] === undefined) sqlParamValues[m[1]] = '';
-  }
-  return Array.from(set);
-});
-
-// Date Range Picker 双向绑定
-const dateRangeModel = computed<string[]>({
+const viewerDateRange = computed<string[]>({
   get: () => (olap.startDate && olap.endDate ? [olap.startDate, olap.endDate] : []),
   set: (val: string[]) => {
+    olap.dateRangePreset = '';
     if (Array.isArray(val) && val.length === 2) {
       olap.startDate = val[0] || '';
       olap.endDate = val[1] || '';
@@ -1311,213 +1421,108 @@ const dateRangeModel = computed<string[]>({
   },
 });
 
-// SQL 结果直通多维图表 & 交叉透视引擎
-const sqlNumCols = computed(() => {
-  if (!sqlRows.value.length) return [];
-  const sample = sqlRows.value[0];
-  return Object.keys(sample).filter((k) => typeof sample[k] === 'number');
-});
-
-const sqlDimCols = computed(() => {
-  if (!sqlRows.value.length) return [];
-  const sample = sqlRows.value[0];
-  return Object.keys(sample).filter((k) => typeof sample[k] !== 'number');
-});
-
-watch(sqlRows, (rows) => {
-  if (!rows.length) return;
-  if (!sqlDimCols.value.includes(sqlVizDim.value)) sqlVizDim.value = sqlDimCols.value[0] || Object.keys(rows[0])[0] || '';
-  if (!sqlNumCols.value.includes(sqlVizNum.value)) sqlVizNum.value = sqlNumCols.value[0] || '';
-  sqlVizColDims.value = sqlVizColDims.value.filter((c) => sqlDimCols.value.includes(c));
-});
-
-const sqlChartBars = computed(() => {
-  const dimCol = sqlVizDim.value;
-  const numCol = sqlVizNum.value;
-  if (!sqlRows.value.length || !numCol) return [];
-  const sliced = sqlRows.value.slice(0, 20);
-  const maxVal = Math.max(...sliced.map((r) => Math.abs(Number(r[numCol] || 0))), 1);
-  return sliced.map((r, i) => {
-    const raw = Number(r[numCol] || 0);
-    return {
-      label: dimCol ? String(r[dimCol] ?? `#${i + 1}`) : `#${i + 1}`,
-      raw,
-      pct: Math.max(2, Math.round((Math.abs(raw) / maxVal) * 100)),
-    };
-  });
-});
-
-const sqlLineData = computed(() => {
-  const items = sqlChartBars.value;
-  if (!items.length) return { points: [] as any[], path: '', areaPath: '' };
-  const maxVal = Math.max(...items.map((i) => i.raw), 1);
-  const minVal = Math.min(...items.map((i) => i.raw), 0);
-  const span = Math.max(maxVal - minVal, 1);
-  const left = 56;
-  const right = 728;
-  const top = 26;
-  const bottom = 195;
-  const stepX = items.length > 1 ? (right - left) / (items.length - 1) : 0;
-  const points = items.map((it, idx) => ({
-    label: it.label,
-    shortLabel: it.label.length > 8 ? it.label.slice(-6) : it.label,
-    raw: it.raw,
-    x: items.length > 1 ? left + idx * stepX : (left + right) / 2,
-    y: bottom - ((it.raw - minVal) / span) * (bottom - top),
-  }));
-  const path = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-  const areaPath = points.length >= 2
-    ? `${path} L ${points[points.length - 1].x.toFixed(1)} 195 L ${points[0].x.toFixed(1)} 195 Z`
-    : '';
-  return { points, path, areaPath };
-});
-
-const sqlDonutData = computed(() => {
-  const items = sqlChartBars.value.filter((i) => i.raw > 0).slice(0, 8);
-  const total = items.reduce((s, i) => s + i.raw, 0);
-  const safeTot = Math.max(total, 1);
-  const circumference = 2 * Math.PI * 92;
-  let acc = 0;
-  const segments = items.map((item, idx) => {
-    const frac = item.raw / safeTot;
-    const dash = frac * circumference;
-    const seg = {
-      label: item.label,
-      raw: item.raw,
-      pct: (frac * 100).toFixed(1),
-      color: SERIES_COLORS[idx % SERIES_COLORS.length],
-      dash: dash.toFixed(2),
-      gap: (circumference - dash).toFixed(2),
-      offset: (-acc).toFixed(2),
-    };
-    acc += dash;
-    return seg;
-  });
-  return { total, segments };
-});
-
-const MAX_PIVOT_COLS = 120;
-
-interface ColHeaderCell {
-  label: string;
-  span: number;
+function getViewerFilterValues(dimCode: string): string[] {
+  const flt = olap.filters.find((f) => f.dim === dimCode && (f.op === 'IN' || f.op === 'EQ'));
+  return flt ? normalizeFilterValues(flt) : [];
 }
 
-function buildNestedColHeaderRows(colTuples: string[][], metricCount: number): ColHeaderCell[][] {
-  if (!colTuples.length) return [];
-  const depth = colTuples[0].length;
-  const rows: ColHeaderCell[][] = [];
-  for (let lvl = 0; lvl < depth; lvl++) {
-    const row: ColHeaderCell[] = [];
-    let i = 0;
-    while (i < colTuples.length) {
-      const prefix = colTuples[i].slice(0, lvl + 1).join('\u0001');
-      let j = i + 1;
-      while (j < colTuples.length && colTuples[j].slice(0, lvl + 1).join('\u0001') === prefix) {
-        j++;
-      }
-      row.push({ label: colTuples[i][lvl], span: (j - i) * metricCount });
-      i = j;
-    }
-    rows.push(row);
+function setViewerFilterValues(dimCode: string, vals: string[]) {
+  const clean = (vals || []).map((v) => String(v).trim()).filter(Boolean);
+  const idx = olap.filters.findIndex((f) => f.dim === dimCode && (f.op === 'IN' || f.op === 'EQ'));
+  if (!clean.length) {
+    if (idx >= 0) olap.filters.splice(idx, 1);
+  } else if (idx >= 0) {
+    olap.filters[idx].op = 'IN';
+    olap.filters[idx].values = clean;
+    olap.filters[idx].value = clean.join(',');
+  } else {
+    olap.filters.push({ dim: dimCode, op: 'IN', value: clean.join(','), valEnd: '', values: clean });
   }
-  return rows;
+  scheduleAutoQuery();
 }
 
-function sortColTuples(tuples: string[][]): string[][] {
-  return [...tuples].sort((a, b) => {
-    for (let i = 0; i < Math.min(a.length, b.length); i++) {
-      const cmp = a[i].localeCompare(b[i], 'zh-CN');
-      if (cmp !== 0) return cmp;
-    }
-    return a.length - b.length;
-  });
-}
+const detailOnlyRows = computed(() =>
+  queryRows.value.filter((r) => r._grouping_id === undefined || r._grouping_id === null || Number(r._grouping_id) === 0)
+);
 
-const sqlPivotData = computed(() => {
-  const rDim = sqlVizDim.value;
-  const cDims = sqlVizColDims.value.filter((c) => c !== rDim);
-  const nCol = sqlVizNum.value;
-  if (!sqlRows.value.length || !rDim || !nCol) return null;
-  const rowSet = new Set<string>();
-  const colTupleMap = new Map<string, string[]>();
-  const matrix: Record<string, Record<string, number>> = {};
-  const rowTotals: Record<string, number> = {};
-  const colTotals: Record<string, number> = {};
-  let grandTotal = 0;
+const rawResultKeys = computed(() =>
+  detailOnlyRows.value.length
+    ? Object.keys(detailOnlyRows.value[0]).filter((k) => k !== '_grouping_id')
+    : []
+);
 
-  for (const r of sqlRows.value) {
-    const rk = String(r[rDim] ?? '空');
-    const cTuple = cDims.length ? cDims.map((d) => String(r[d] ?? '空')) : [nCol];
-    const ck = cTuple.join(' / ');
-    rowSet.add(rk);
-    if (!colTupleMap.has(ck)) colTupleMap.set(ck, cTuple);
-    const val = Number(r[nCol] ?? 0);
-    if (!matrix[rk]) matrix[rk] = {};
-    matrix[rk][ck] = (matrix[rk][ck] || 0) + val;
-    rowTotals[rk] = (rowTotals[rk] || 0) + val;
-    colTotals[ck] = (colTotals[ck] || 0) + val;
-    grandTotal += val;
+const computedDetailRows = computed(() => {
+  const rows = detailOnlyRows.value;
+  if (!rows.length || tableCalcMode.value === 'none' || !activeVisualMetric.value) {
+    return rows;
   }
-
-  const allTuples = sortColTuples(Array.from(colTupleMap.values()));
-  const truncatedCols = allTuples.length > MAX_PIVOT_COLS;
-  const colTuples = truncatedCols ? allTuples.slice(0, MAX_PIVOT_COLS) : allTuples;
-  const colKeys = colTuples.map((t) => t.join(' / '));
-  const colHeaderRows = buildNestedColHeaderRows(colTuples, 1);
-
-  return {
-    rowDim: rDim,
-    colDim: cDims.join(' / '),
-    numCol: nCol,
-    rowKeys: Array.from(rowSet),
-    colKeys,
-    colHeaderRows,
-    truncatedCols,
-    totalColCount: allTuples.length,
-    matrix,
-    rowTotals,
-    colTotals,
-    grandTotal,
-  };
+  const sample = rows[0];
+  if (tableCalcMode.value === 'rank' && sample._calc_rank !== undefined) return rows;
+  if (tableCalcMode.value === 'running' && sample._calc_running !== undefined) return rows;
+  if (tableCalcMode.value === 'share' && sample._calc_share !== undefined) {
+    return rows.map((r) => ({
+      ...r,
+      _calc_share: (Number(r._calc_share || 0) * 100).toFixed(1),
+    }));
+  }
+  const mKey = activeVisualMetric.value;
+  const total = rows.reduce((s, r) => s + Number(r[mKey] || 0), 0);
+  const sortedVals = [...rows].map((r) => Number(r[mKey] || 0)).sort((a, b) => b - a);
+  let running = 0;
+  return rows.map((r) => {
+    const v = Number(r[mKey] || 0);
+    running += v;
+    if (tableCalcMode.value === 'rank') return { ...r, _calc_rank: sortedVals.indexOf(v) + 1 };
+    if (tableCalcMode.value === 'running') return { ...r, _calc_running: Math.round(running * 100) / 100 };
+    return { ...r, _calc_share: total === 0 ? '0.0' : ((v / total) * 100).toFixed(1) };
+  });
 });
+
+const detailTableKeys = computed(() => {
+  const base = rawResultKeys.value;
+  const extra = tableCalcMode.value === 'rank'
+    ? '_calc_rank'
+    : tableCalcMode.value === 'running'
+      ? '_calc_running'
+      : tableCalcMode.value === 'share'
+        ? '_calc_share'
+        : '';
+  if (extra && !base.includes(extra)) return [...base, extra];
+  return base;
+});
+
+function detailColTitle(col: string) {
+  if (col === '_calc_rank') return '排名 (Rank)';
+  if (col === '_calc_running') return '累计求和';
+  if (col === '_calc_share') return '总计占比';
+  if (metricNameMap.value[col]) {
+    return formatMetricHeaderLabel(metricNameMap.value[col], effectiveMetricFormats.value[col], metricUnitMap.value[col]);
+  }
+  return dimNameMap.value[col] || col;
+}
 
 const numericColumns = computed(() => {
-  if (!queryRows.value.length) return [];
-  const sample = queryRows.value[0];
-  return Object.keys(sample).filter((k) => typeof sample[k] === 'number' && !k.endsWith('_growth_rate'));
+  const rows = detailOnlyRows.value;
+  if (!rows.length) return [];
+  const sample = rows[0];
+  return Object.keys(sample).filter(
+    (k) =>
+      typeof sample[k] === 'number' &&
+      !k.endsWith('_growth_rate') &&
+      k !== '_grouping_id' &&
+      !k.startsWith('_calc_')
+  );
 });
 
 watch(numericColumns, (cols) => {
   if (cols.length && !cols.includes(activeVisualMetric.value)) {
     activeVisualMetric.value = cols[0];
   }
-  const kept = pivotSelectedMetrics.value.filter((m) => cols.includes(m));
-  if (!kept.length && cols.length) {
-    pivotSelectedMetrics.value = cols.slice(0, 2);
-  } else if (kept.length !== pivotSelectedMetrics.value.length) {
-    pivotSelectedMetrics.value = kept;
-  }
 });
 
-function togglePivotGroup(groupKey: string) {
-  collapsedPivotGroups[groupKey] = !collapsedPivotGroups[groupKey];
-}
-
-const summaryKpis = computed(() => {
-  if (!queryRows.value.length) return [];
-  return olap.metrics
-    .filter((m) => numericColumns.value.includes(m))
-    .slice(0, 4)
-    .map((m) => {
-      const vals = queryRows.value.map((r) => Number(r[m] || 0));
-      const sum = vals.reduce((a, b) => a + b, 0);
-      return { key: m, label: metricNameMap.value[m] || m, sum, avg: sum / Math.max(vals.length, 1), max: Math.max(...vals, 0) };
-    });
-});
-
-const pivotData = computed(() => {
-  if (!queryRows.value.length || !numericColumns.value.length) return null;
+const pivotData = computed<PivotDataModel | null>(() => {
+  const detailRows = detailOnlyRows.value;
+  if (!detailRows.length || !numericColumns.value.length) return null;
   let rDims = [...olap.rowDims];
   let cDims = [...olap.colDims];
   if (!cDims.length && rDims.length >= 2) {
@@ -1526,9 +1531,8 @@ const pivotData = computed(() => {
   }
   if (!rDims.length || !cDims.length) return null;
 
-  const metrics = pivotSelectedMetrics.value.length
-    ? pivotSelectedMetrics.value.filter((m) => numericColumns.value.includes(m))
-    : [numericColumns.value[0]];
+  const allMetricCodes = [...olap.metrics, ...olap.adHocMetrics.map((a) => a.code)];
+  const metrics = allMetricCodes.filter((m) => numericColumns.value.includes(m));
   if (!metrics.length) return null;
 
   const hasMultiRowDims = rDims.length > 1;
@@ -1536,7 +1540,12 @@ const pivotData = computed(() => {
   const colTotals: Record<string, Record<string, number>> = {};
   const grandTotals: Record<string, number> = {};
   const maxByMetric: Record<string, number> = {};
-  metrics.forEach((m) => { grandTotals[m] = 0; maxByMetric[m] = 1; });
+  const minByMetric: Record<string, number> = {};
+  metrics.forEach((m) => {
+    grandTotals[m] = 0;
+    maxByMetric[m] = 1;
+    minByMetric[m] = Infinity;
+  });
 
   const groupMap = new Map<string, {
     key: string;
@@ -1551,7 +1560,7 @@ const pivotData = computed(() => {
     }>;
   }>();
 
-  for (const row of queryRows.value) {
+  for (const row of detailRows) {
     const rTuple = rDims.map((d) => String(row[d] ?? '空'));
     const gKey = rTuple[0];
     const rk = rTuple.join(' / ');
@@ -1584,6 +1593,37 @@ const pivotData = computed(() => {
       colTotals[ck][m] = (colTotals[ck][m] || 0) + val;
       grandTotals[m] = (grandTotals[m] || 0) + val;
       if (child.cells[ck][m] > maxByMetric[m]) maxByMetric[m] = child.cells[ck][m];
+      if (child.cells[ck][m] < minByMetric[m]) minByMetric[m] = child.cells[ck][m];
+    }
+  }
+
+  metrics.forEach((m) => {
+    if (!Number.isFinite(minByMetric[m])) minByMetric[m] = 0;
+  });
+
+  const summaryRows = queryRows.value.filter((r) => Number(r._grouping_id || 0) > 0);
+  for (const sRow of summaryRows) {
+    const allRowNull = rDims.every((d) => sRow[d] === null || sRow[d] === undefined);
+    const allColNull = cDims.every((d) => sRow[d] === null || sRow[d] === undefined);
+    if (allRowNull && allColNull) {
+      for (const m of metrics) {
+        if (sRow[m] !== null && sRow[m] !== undefined) grandTotals[m] = Number(sRow[m]);
+      }
+    } else if (!allRowNull && allColNull) {
+      const rTuple = rDims.map((d) => String(sRow[d] ?? '空'));
+      const grp = groupMap.get(rTuple[0]);
+      const child = grp?.childMap.get(rTuple.join(' / '));
+      if (child) {
+        for (const m of metrics) {
+          if (sRow[m] !== null && sRow[m] !== undefined) child.rowTotals[m] = Number(sRow[m]);
+        }
+      }
+    } else if (allRowNull && !allColNull) {
+      const ck = cDims.map((d) => String(sRow[d] ?? '空')).join(' / ');
+      if (!colTotals[ck]) colTotals[ck] = {};
+      for (const m of metrics) {
+        if (sRow[m] !== null && sRow[m] !== undefined) colTotals[ck][m] = Number(sRow[m]);
+      }
     }
   }
 
@@ -1601,13 +1641,7 @@ const pivotData = computed(() => {
     children: Array.from(g.childMap.values()),
   }));
 
-  const tabularRows: Array<{
-    rk: string;
-    tuple: string[];
-    firstColSpan: number;
-    cells: Record<string, Record<string, number>>;
-    rowTotals: Record<string, number>;
-  }> = [];
+  const tabularRows: PivotDataModel['tabularRows'] = [];
   for (const grp of groups) {
     grp.children.forEach((child, idx) => {
       tabularRows.push({
@@ -1623,6 +1657,8 @@ const pivotData = computed(() => {
   return {
     rowLabel: rDims.map((d) => dimNameMap.value[d] || d).join(' / '),
     colLabel: cDims.map((d) => dimNameMap.value[d] || d).join(' / '),
+    rowDimCodes: rDims,
+    colDimCodes: cDims,
     rowDimNames: rDims.map((d) => dimNameMap.value[d] || d),
     metrics,
     hasMultiRowDims,
@@ -1636,274 +1672,229 @@ const pivotData = computed(() => {
     colTotals,
     grandTotals,
     maxByMetric,
+    minByMetric,
   };
 });
 
-function pivotCellStyle(val: number | undefined, maxCell: number) {
-  if (!pivotHeatmap.value || !val || val <= 0) return {};
-  const ratio = Math.min(1, val / Math.max(maxCell, 1));
-  return { background: `rgba(22, 93, 255, ${(0.06 + ratio * 0.28).toFixed(2)})` };
-}
-
-const chartSeries = computed(() => {
-  if (!queryRows.value.length || !activeVisualMetric.value) return [];
-  const metricCol = activeVisualMetric.value;
-  const dims = Array.from(new Set([...olap.rowDims, ...olap.colDims]));
-  const sliced = queryRows.value.slice(0, 20);
-  const maxVal = Math.max(...sliced.map((r) => Math.abs(Number(r[metricCol] || 0))), 1);
-  return sliced.map((r, i) => {
-    const raw = Number(r[metricCol] || 0);
-    const label = dims.length ? dims.map((d) => String(r[d] ?? '')).join(' · ') : `#${i + 1}`;
-    return {
-      label,
-      primaryVal: dims.length ? String(r[dims[0]] ?? '') : '',
-      raw,
-      pct: Math.max(2, Math.round((Math.abs(raw) / maxVal) * 100)),
-    };
-  });
-});
-
-// Donut Chart Engine
-const donutTotal = computed(() => chartSeries.value.reduce((s, i) => s + Math.max(i.raw, 0), 0));
-
-const donutSegments = computed(() => {
-  const items = chartSeries.value.filter((i) => i.raw > 0).slice(0, 8);
-  const tot = Math.max(items.reduce((s, i) => s + i.raw, 0), 1);
-  const circumference = 2 * Math.PI * 92;
-  let acc = 0;
-  return items.map((item, idx) => {
-    const frac = item.raw / tot;
-    const dash = frac * circumference;
-    const seg = {
-      label: item.label,
-      raw: item.raw,
-      pct: (frac * 100).toFixed(1),
-      color: SERIES_COLORS[idx % SERIES_COLORS.length],
-      dash: dash.toFixed(2),
-      gap: (circumference - dash).toFixed(2),
-      offset: (-acc).toFixed(2),
-    };
-    acc += dash;
-    return seg;
-  });
-});
-
-// Combo Chart Engine (Bar + Secondary Line)
-const comboChart = computed(() => {
-  const barMetric = activeVisualMetric.value;
-  const lineMetric = numericColumns.value.find((m) => m !== barMetric) || '';
-  const dims = Array.from(new Set([...olap.rowDims, ...olap.colDims]));
-  const sliced = queryRows.value.slice(0, 14);
-  if (!sliced.length || !barMetric) {
-    return { barMetric, lineMetric, bars: [], linePoints: [], linePath: '' };
-  }
-  const maxBar = Math.max(...sliced.map((r) => Math.abs(Number(r[barMetric] || 0))), 1);
-  const maxLine = lineMetric ? Math.max(...sliced.map((r) => Math.abs(Number(r[lineMetric] || 0))), 1) : 1;
-  const left = 64;
-  const right = 720;
-  const top = 28;
-  const bottom = 195;
-  const step = sliced.length > 1 ? (right - left) / (sliced.length - 1) : 0;
-  const barW = Math.min(34, Math.max(12, Math.floor((right - left) / Math.max(sliced.length * 1.8, 1))));
-
-  const bars = sliced.map((r, i) => {
-    const raw = Number(r[barMetric] || 0);
-    const label = dims.length ? dims.map((d) => String(r[d] ?? '')).join(' · ') : `#${i + 1}`;
-    const h = Math.max(2, (Math.abs(raw) / maxBar) * (bottom - top));
-    return {
-      label,
-      shortLabel: label.length > 8 ? label.slice(-6) : label,
-      raw,
-      x: sliced.length > 1 ? left + i * step : (left + right) / 2,
-      y: bottom - h,
-      h,
-      w: barW,
-    };
-  });
-
-  const linePoints = lineMetric
-    ? sliced.map((r, i) => {
-        const raw = Number(r[lineMetric] || 0);
-        const label = dims.length ? dims.map((d) => String(r[d] ?? '')).join(' · ') : `#${i + 1}`;
-        return {
-          label,
-          raw,
-          x: sliced.length > 1 ? left + i * step : (left + right) / 2,
-          y: bottom - (Math.abs(raw) / maxLine) * (bottom - top),
-        };
-      })
-    : [];
-
-  const linePath = linePoints.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-  return { barMetric, lineMetric, bars, linePoints, linePath };
-});
-
-// Multi-series Line Chart Engine
-const multiSeriesChart = computed(() => {
-  if (!queryRows.value.length || !activeVisualMetric.value) {
-    return { xLabels: [] as Array<{ x: number; shortLabel: string }>, series: [] as any[] };
-  }
-  const metricCol = activeVisualMetric.value;
-  const dims = Array.from(new Set([...olap.rowDims, ...olap.colDims]));
-  const xDim = dims.find((d) => d.includes('date') || d.includes('time')) || dims[0];
-  const sDim = dims.find((d) => d !== xDim);
-
-  const xKeys = Array.from(new Set(queryRows.value.map((r, i) => (xDim ? String(r[xDim] ?? '') : `#${i + 1}`)))).sort();
-  const sKeys = sDim
-    ? Array.from(new Set(queryRows.value.map((r) => String(r[sDim] ?? '默认')))).slice(0, 6)
-    : [metricNameMap.value[metricCol] || metricCol];
-
-  const agg: Record<string, Record<string, number>> = {};
-  let maxVal = 1;
-  let minVal = Infinity;
-
-  for (const r of queryRows.value) {
-    const xk = xDim ? String(r[xDim] ?? '') : '#1';
-    const sk = sDim ? String(r[sDim] ?? '默认') : sKeys[0];
-    if (!sKeys.includes(sk)) continue;
-    if (!agg[sk]) agg[sk] = {};
-    agg[sk][xk] = (agg[sk][xk] || 0) + Number(r[metricCol] || 0);
-  }
-  for (const sk of sKeys) {
-    for (const xk of xKeys) {
-      const v = agg[sk]?.[xk] ?? 0;
-      if (v > maxVal) maxVal = v;
-      if (v < minVal) minVal = v;
-    }
-  }
-  if (!Number.isFinite(minVal)) minVal = 0;
-  const baseMin = Math.min(minVal, 0);
-  const span = Math.max(maxVal - baseMin, 1);
-
-  const left = 56;
-  const right = 728;
-  const top = 26;
-  const bottom = 195;
-  const stepX = xKeys.length > 1 ? (right - left) / (xKeys.length - 1) : 0;
-
-  const xLabels = xKeys.map((xk, idx) => ({
-    x: xKeys.length > 1 ? left + idx * stepX : (left + right) / 2,
-    shortLabel: xk.length > 10 ? xk.slice(-5) : xk,
-  }));
-
-  const series = sKeys.map((sk, sIdx) => {
-    const color = SERIES_COLORS[sIdx % SERIES_COLORS.length];
-    const points = xKeys.map((xk, idx) => {
-      const raw = agg[sk]?.[xk] ?? 0;
-      return {
-        xLabel: xk,
-        raw,
-        x: xKeys.length > 1 ? left + idx * stepX : (left + right) / 2,
-        y: bottom - ((raw - baseMin) / span) * (bottom - top),
-      };
-    });
-    const path = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-    const areaPath = points.length >= 2
-      ? `${path} L ${points[points.length - 1].x.toFixed(1)} 195 L ${points[0].x.toFixed(1)} 195 Z`
-      : '';
-    return { name: sk, color, points, path, areaPath };
-  });
-
-  return { xLabels, series };
-});
-
-function formatNum(v: any): string {
-  if (v === undefined || v === null || Number.isNaN(Number(v))) return '-';
-  const num = Number(v);
-  return Number.isInteger(num) ? num.toLocaleString() : num.toLocaleString(undefined, { maximumFractionDigits: 2 });
-}
-
-// Export Chart PNG (2x HiDPI)
-function exportChartPng() {
-  const svgEl = activeChartSvg.value;
-  if (!svgEl) {
-    Message.info('请先切换至「多系列折线 / 环形占比 / 柱折组合」视图导出高清 PNG');
-    return;
-  }
-  const serializer = new XMLSerializer();
-  const svgStr = serializer.serializeToString(svgEl);
-  const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const img = new Image();
-  img.onload = () => {
-    const w = svgEl.viewBox.baseVal.width || 760;
-    const h = svgEl.viewBox.baseVal.height || 260;
-    const canvas = document.createElement('canvas');
-    canvas.width = w * 2;
-    canvas.height = h * 2;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.scale(2, 2);
-      ctx.drawImage(img, 0, 0, w, h);
-      const a = document.createElement('a');
-      a.href = canvas.toDataURL('image/png');
-      a.download = `${olap.modelCode}_${chartKind.value}.png`;
-      a.click();
-      Message.success('已导出高清图表 PNG');
-    }
-    URL.revokeObjectURL(url);
+function collectShareableState() {
+  return {
+    modelCode: olap.modelCode,
+    rowDims: olap.rowDims,
+    colDims: olap.colDims,
+    metrics: olap.metrics,
+    adHocMetrics: olap.adHocMetrics,
+    metricFormats: olap.metricFormats,
+    filterLogic: olap.filterLogic,
+    filters: olap.filters.map((f) => ({
+      dim: f.dim,
+      op: f.op,
+      value: f.value,
+      valEnd: f.valEnd,
+      values: normalizeFilterValues(f),
+    })),
+    having: olap.having.filter((h) => h.metric && h.value !== undefined),
+    startDate: olap.startDate,
+    endDate: olap.endDate,
+    dateRangePreset: olap.dateRangePreset,
+    timeGranularity: olap.timeGranularity,
+    compareType: olap.compareType,
+    orderBy: olap.orderBy,
+    orderDir: olap.orderDir,
+    limit: olap.limit,
+    resultTab: resultTab.value,
+    chartKind: chartKind.value,
   };
-  img.src = url;
 }
 
-// Share Analysis Link (URL Hash State Serialization)
-async function shareAnalysisLink() {
+// 双态分享 1：编辑态副本分享（独立 Fork，接收者编辑后与原作者彻底解耦）
+async function shareForkLink() {
   try {
-    const state = {
-      modelCode: olap.modelCode,
-      rowDims: olap.rowDims,
-      colDims: olap.colDims,
-      metrics: olap.metrics,
-      filters: olap.filters.map((f) => ({ dim: f.dim, value: f.value })),
-      having: olap.having.filter((h) => h.metric && h.value !== undefined),
-      startDate: olap.startDate,
-      endDate: olap.endDate,
-      timeGranularity: olap.timeGranularity,
-      compareType: olap.compareType,
-      orderBy: olap.orderBy,
-      orderDir: olap.orderDir,
-      limit: olap.limit,
-      resultTab: resultTab.value,
-      chartKind: chartKind.value,
-    };
+    const state = { ...collectShareableState(), shareKind: 'FORK' };
+    try {
+      const res = await dmpApi.createAppShortLink(state);
+      const shortUrl = `${window.location.origin}${window.location.pathname}#/adhoc?s=${res.shortCode}`;
+      await navigator.clipboard.writeText(shortUrl);
+      Message.success(`已复制编辑态副本链接（#${res.shortCode}），他人打开即拥有独立草稿`);
+      return;
+    } catch {
+      // 离线降级
+    }
     const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(state))));
     const shareUrl = `${window.location.origin}${window.location.pathname}#/adhoc?q=${encoded}`;
-    window.history.replaceState(null, '', `#/adhoc?q=${encoded}`);
     await navigator.clipboard.writeText(shareUrl);
-    Message.success('已复制分析分享链接，打开即可还原当前多维视图');
+    Message.success('已复制编辑态副本链接，他人打开即可独立编辑');
   } catch (e: any) {
-    Message.error(e.message || '生成分享链接失败');
+    Message.error(e.message || '生成副本链接失败');
   }
 }
 
-function tryRestoreFromHash(): boolean {
+// 双态分享 2：发布为只读查询报表（唯一权威版本 + 按查看者 RLS/CLS 隔离）
+function openPublishModal() {
+  publishForm.name = reportMeta.name || `${currentDataset.value?.model_name || olap.modelCode} - 查询报表`;
+  publishForm.description =
+    reportMeta.description ||
+    `维度：${[...olap.rowDims, ...olap.colDims].map((d) => dimNameMap.value[d] || d).join(' × ')}；指标：${olap.metrics.map((m) => metricNameMap.value[m] || m).join('、')}`;
+  publishForm.exposedFilters = publishOptions.exposedFilters.length
+    ? [...publishOptions.exposedFilters]
+    : [...olap.rowDims, ...olap.colDims].slice(0, 3);
+  publishForm.allowExport = publishOptions.allowExport;
+  publishForm.allowDrillthrough = publishOptions.allowDrillthrough;
+  publishModalVisible.value = true;
+}
+
+async function confirmPublishReport() {
+  if (!publishForm.name.trim()) {
+    Message.warning('请输入报表标题');
+    return;
+  }
+  const appId = currentAppId.value || `rpt_${Date.now()}`;
+  const app: SavedDataApp = {
+    id: appId,
+    shortCode: currentShortCode.value || undefined,
+    name: publishForm.name.trim(),
+    description: publishForm.description.trim(),
+    chartType: pivotData.value ? 'pivot' : chartKind.value === 'line' ? 'line' : 'bar',
+    modelCode: olap.modelCode,
+    rowDims: [...olap.rowDims],
+    colDims: [...olap.colDims],
+    metrics: [...olap.metrics],
+    adHocMetrics: [...olap.adHocMetrics],
+    metricFormats: JSON.parse(JSON.stringify(olap.metricFormats)),
+    publishMode: 'PUBLISHED',
+    publishOptions: {
+      exposedFilters: [...publishForm.exposedFilters],
+      allowExport: publishForm.allowExport,
+      allowDrillthrough: publishForm.allowDrillthrough,
+    },
+    filterLogic: olap.filterLogic,
+    filters: olap.filters.map((f) => ({
+      dim: f.dim,
+      op: f.op,
+      value: f.value,
+      values: normalizeFilterValues(f),
+    })),
+    having: olap.having.filter((h) => h.metric && h.value !== undefined) as any,
+    startDate: olap.startDate,
+    endDate: olap.endDate,
+    dateRangePreset: olap.dateRangePreset || '',
+    timeGranularity: olap.timeGranularity || '',
+    compareType: olap.compareType || '',
+    orderBy: olap.orderBy || '',
+    orderDir: olap.orderDir || 'DESC',
+    limit: olap.limit,
+    updatedAt: new Date().toISOString().slice(0, 10),
+  };
+
+  const list = await saveDataAppRemote(dmpApi, app);
+  const saved = list.find((item) => item.id === appId);
+  currentAppId.value = appId;
+  currentShortCode.value = saved?.shortCode || '';
+  reportMeta.name = app.name;
+  reportMeta.description = app.description;
+  publishOptions.exposedFilters = [...publishForm.exposedFilters];
+  publishOptions.allowExport = publishForm.allowExport;
+  publishOptions.allowDrillthrough = publishForm.allowDrillthrough;
+  publishModalVisible.value = false;
+
+  if (currentShortCode.value) {
+    const rptUrl = `${window.location.origin}${window.location.pathname}#/adhoc?r=${currentShortCode.value}`;
+    try {
+      await navigator.clipboard.writeText(rptUrl);
+      Message.success(`已发布为只读查询报表并复制链接（#/adhoc?r=${currentShortCode.value}）`);
+    } catch {
+      Message.success(`已发布为只读查询报表，短码：${currentShortCode.value}`);
+    }
+  } else {
+    Message.success('已发布为只读查询报表并同步至「数据看板」');
+  }
+}
+
+function forkPublishedReport() {
+  isReadOnlyReport.value = false;
+  currentAppId.value = '';
+  currentShortCode.value = '';
+  forkNotice.value = '已基于只读报表创建您的独立编辑副本';
+  window.history.replaceState(null, '', '#/adhoc');
+  Message.success('已切换至独立编辑态副本，您的修改不会影响已发布报表');
+}
+
+function applyRestoredState(state: any, options: { asReadOnlyReport?: boolean; asFork?: boolean } = {}): boolean {
+  if (!state?.modelCode) return false;
+  olap.modelCode = state.modelCode;
+  olap.rowDims = state.rowDims || [];
+  olap.colDims = state.colDims || [];
+  olap.metrics = state.metrics || [];
+  olap.adHocMetrics = Array.isArray(state.adHocMetrics) ? state.adHocMetrics : [];
+  olap.metricFormats = state.metricFormats ? JSON.parse(JSON.stringify(state.metricFormats)) : {};
+  olap.filterLogic = state.filterLogic === 'OR' ? 'OR' : 'AND';
+  olap.filters = (state.filters || []).map((f: any) => restoreUiFilterItem(f));
+  olap.having = (state.having || []).map((h: any) => ({ metric: h.metric, op: h.op || '>', value: Number(h.value) }));
+  olap.startDate = state.startDate || '';
+  olap.endDate = state.endDate || '';
+  olap.dateRangePreset = state.dateRangePreset || '';
+  olap.timeGranularity = state.timeGranularity || '';
+  olap.compareType = state.compareType || '';
+  olap.orderBy = state.orderBy || '';
+  olap.orderDir = state.orderDir || 'DESC';
+  olap.limit = state.limit || 500;
+  if (state.resultTab && ['pivot', 'table', 'chart'].includes(state.resultTab)) {
+    resultTab.value = state.resultTab;
+  } else if (state.chartType === 'line' || state.chartType === 'bar') {
+    resultTab.value = 'chart';
+    chartKind.value = state.chartType;
+  } else if (state.chartType === 'table') {
+    resultTab.value = 'table';
+  } else {
+    resultTab.value = 'pivot';
+  }
+  if (state.chartKind) chartKind.value = state.chartKind;
+
+  if (options.asReadOnlyReport) {
+    isReadOnlyReport.value = true;
+    simRole.value = '';
+    currentAppId.value = state.id || '';
+    currentShortCode.value = state.shortCode || '';
+    reportMeta.name = state.name || '已发布查询报表';
+    reportMeta.description = state.description || '';
+    publishOptions.exposedFilters = state.publishOptions?.exposedFilters || [];
+    publishOptions.allowExport = state.publishOptions?.allowExport !== false;
+    publishOptions.allowDrillthrough = state.publishOptions?.allowDrillthrough !== false;
+  } else if (options.asFork) {
+    isReadOnlyReport.value = false;
+    currentAppId.value = '';
+    currentShortCode.value = '';
+    forkNotice.value = '已基于分享快照创建独立副本（修改不影响原作者）';
+  }
+  return true;
+}
+
+async function tryRestoreFromHash(): Promise<boolean> {
+  // 1) 发布态只读查询报表：#/adhoc?r=<shortCode>
+  const reportMatch = window.location.hash.match(/[?&]r=([a-zA-Z0-9_-]+)/);
+  if (reportMatch) {
+    try {
+      const state = await dmpApi.resolveAppShortLink(reportMatch[1]);
+      return applyRestoredState(state, { asReadOnlyReport: true });
+    } catch {
+      return false;
+    }
+  }
+  // 2) 编辑态独立副本分享：#/adhoc?s=<shortCode>
+  const shortMatch = window.location.hash.match(/[?&]s=([a-zA-Z0-9_-]+)/);
+  if (shortMatch) {
+    try {
+      const state = await dmpApi.resolveAppShortLink(shortMatch[1]);
+      return applyRestoredState(state, { asFork: true });
+    } catch {
+      return false;
+    }
+  }
+  // 3) 兼容旧 Base64 分享：#/adhoc?q=<base64>
   const match = window.location.hash.match(/[?&]q=([^&]+)/);
   if (!match) return false;
   try {
     const state = JSON.parse(decodeURIComponent(escape(atob(match[1]))));
-    if (!state.modelCode) return false;
-    olap.modelCode = state.modelCode;
-    olap.rowDims = state.rowDims || [];
-    olap.colDims = state.colDims || [];
-    olap.metrics = state.metrics || [];
-    olap.filters = (state.filters || []).map((f: any) => ({
-      dim: f.dim,
-      value: f.value || '',
-      values: f.value ? String(f.value).split(',').map((s) => s.trim()).filter(Boolean) : [],
-    }));
-    olap.having = (state.having || []).map((h: any) => ({ metric: h.metric, op: h.op || '>', value: Number(h.value) }));
-    olap.startDate = state.startDate || '';
-    olap.endDate = state.endDate || '';
-    olap.timeGranularity = state.timeGranularity || '';
-    olap.compareType = state.compareType || '';
-    olap.orderBy = state.orderBy || '';
-    olap.orderDir = state.orderDir || 'DESC';
-    olap.limit = state.limit || 500;
-    if (state.resultTab) resultTab.value = state.resultTab;
-    if (state.chartKind) chartKind.value = state.chartKind;
-    return true;
+    return applyRestoredState(state, { asFork: true });
   } catch {
     return false;
   }
@@ -1939,7 +1930,7 @@ function swapRowsAndCols() {
 function toggleMetric(code: string) {
   const idx = olap.metrics.indexOf(code);
   if (idx >= 0) {
-    if (olap.metrics.length === 1) {
+    if (olap.metrics.length === 1 && !olap.adHocMetrics.length) {
       Message.warning('至少保留一个度量指标');
       return;
     }
@@ -1950,34 +1941,134 @@ function toggleMetric(code: string) {
   scheduleAutoQuery();
 }
 
-async function ensureDimCandidates(dimCode: string) {
-  if (!dimCode || dimCandidates[dimCode]?.length) return;
-  const firstMetric = olap.metrics[0] || currentMetrics.value[0]?.metric_code;
-  if (!firstMetric) return;
+function normalizeFilterValues(flt: UiFilterItem): string[] {
+  if (flt.op === 'IS_NULL' || flt.op === 'IS_NOT_NULL') return [];
+  if (flt.op === 'BETWEEN') {
+    return [flt.value || '', flt.valEnd || ''].map((s) => s.trim()).filter(Boolean);
+  }
+  if (flt.op === 'LIKE' || flt.op === 'NOT_LIKE') {
+    return flt.value?.trim() ? [flt.value.trim()] : [];
+  }
+  if (Array.isArray(flt.values)) {
+    return flt.values.map((v) => String(v ?? '').trim()).filter(Boolean);
+  }
+  if (typeof flt.values === 'string' && flt.values.trim()) {
+    return [flt.values.trim()];
+  }
+  return flt.value ? flt.value.split(',').map((s) => s.trim()).filter(Boolean) : [];
+}
+
+function restoreUiFilterItem(f: any): UiFilterItem {
+  const op: FilterOperator = f.op || 'IN';
+  const arr: string[] = Array.isArray(f.values)
+    ? f.values.map((v: any) => String(v ?? '').trim()).filter(Boolean)
+    : f.value
+      ? String(f.value).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+  return {
+    dim: f.dim || '',
+    op,
+    value: op === 'BETWEEN' ? (arr[0] || f.value || '') : (f.value || arr.join(',')),
+    valEnd: op === 'BETWEEN' ? (f.valEnd || arr[1] || '') : '',
+    values: op === 'EQ' || op === 'NE' ? (arr[0] || '') : arr,
+  };
+}
+
+function buildRoleHeaders(): Record<string, string> {
+  if (isReadOnlyReport.value) return {};
+  const headers: Record<string, string> = {};
+  if (simRole.value) headers['X-User-Role'] = encodeURIComponent(simRole.value);
+  if (simRole.value === 'regional_manager' && simRegion.value) {
+    headers['X-User-Region'] = encodeURIComponent(simRegion.value);
+  }
+  return headers;
+}
+
+let dimSearchTimer: number | null = null;
+function onDimCandidateSearch(dimCode: string, keyword: string) {
+  if (!dimCode) return;
+  if (dimSearchTimer) window.clearTimeout(dimSearchTimer);
+  dimSearchTimer = window.setTimeout(() => ensureDimCandidates(dimCode, keyword), 260);
+}
+
+async function ensureDimCandidates(dimCode: string, keyword = '') {
+  if (!dimCode || !olap.modelCode) return;
   try {
-    const res = await dmpApi.queryMetrics({
-      modelCode: olap.modelCode,
-      metrics: [firstMetric],
-      dimensions: [dimCode],
-      limit: 50,
-      useCache: true,
-    });
+    const normalizedFilters = olap.filters.map((f) => ({
+      dim: f.dim,
+      op: f.op,
+      value: f.value,
+      values: normalizeFilterValues(f),
+    }));
+    const res = await dmpApi.queryDimensionValues(
+      {
+        modelCode: olap.modelCode,
+        dimCode,
+        keyword: keyword.trim() || undefined,
+        limit: 80,
+        startDate: olap.dateRangePreset ? undefined : olap.startDate || undefined,
+        endDate: olap.dateRangePreset ? undefined : olap.endDate || undefined,
+        dateRangePreset: olap.dateRangePreset || undefined,
+        filterTree: buildFilterTree(normalizedFilters, olap.filterLogic),
+      },
+      buildRoleHeaders()
+    );
     dimCandidates[dimCode] = Array.from(
-      new Set((res.rows || []).map((r: any) => String(r[dimCode] ?? '')).filter(Boolean))
+      new Set((res.items || []).map((v: any) => String(v ?? '')).filter(Boolean))
     );
   } catch {
-    dimCandidates[dimCode] = [];
+    dimCandidates[dimCode] = dimCandidates[dimCode] || [];
   }
 }
 
 function addFilterForDim(dimCode: string) {
-  olap.filters.push({ dim: dimCode, value: '', values: [] });
+  olap.filters.push({ dim: dimCode, op: 'IN', value: '', valEnd: '', values: [] });
   ensureDimCandidates(dimCode);
 }
 
-function syncFilterValue(flt: UiFilterItem) {
-  flt.value = (flt.values || []).join(',');
+function onFilterDimChange(flt: UiFilterItem) {
+  flt.value = '';
+  flt.valEnd = '';
+  flt.values = flt.op === 'EQ' || flt.op === 'NE' ? '' : [];
+  ensureDimCandidates(flt.dim);
+}
+
+function onFilterOpChange(flt: UiFilterItem) {
+  const prev = normalizeFilterValues(flt);
+  if (flt.op === 'EQ' || flt.op === 'NE') {
+    flt.values = prev[0] || '';
+    flt.value = prev[0] || '';
+  } else if (flt.op === 'IN' || flt.op === 'NOT_IN') {
+    flt.values = prev;
+    flt.value = prev.join(',');
+  } else if (flt.op === 'LIKE' || flt.op === 'NOT_LIKE') {
+    flt.value = prev[0] || '';
+    flt.values = [];
+  } else if (flt.op === 'BETWEEN') {
+    flt.value = prev[0] || '';
+    flt.valEnd = prev[1] || '';
+    flt.values = [];
+  } else {
+    flt.value = '';
+    flt.valEnd = '';
+    flt.values = [];
+  }
   scheduleAutoQuery();
+}
+
+function syncFilterValue(flt: UiFilterItem) {
+  flt.value = normalizeFilterValues(flt).join(',');
+  scheduleAutoQuery();
+}
+
+function syncFilterTextValue(flt: UiFilterItem) {
+  flt.values = flt.value?.trim() ? [flt.value.trim()] : [];
+  scheduleAutoQuery();
+}
+
+function syncFilterRangeValue(flt: UiFilterItem) {
+  flt.values = [flt.value || '', flt.valEnd || ''].map((s) => s.trim()).filter(Boolean);
+  if (flt.values.length >= 2) scheduleAutoQuery();
 }
 
 function removeFilter(idx: number) {
@@ -1994,43 +2085,64 @@ function removeHaving(idx: number) {
   scheduleAutoQuery();
 }
 
-function applyDatePreset(preset: '7d' | '30d' | 'nov' | 'all') {
+function applyDatePreset(preset: 'LAST_7D' | 'LAST_30D' | 'WTD' | 'MTD' | 'QTD' | 'YTD' | 'LAST_MONTH' | 'nov' | 'all') {
   if (preset === 'all') {
+    olap.dateRangePreset = '';
     olap.startDate = '';
     olap.endDate = '';
   } else if (preset === 'nov') {
+    olap.dateRangePreset = '';
     olap.startDate = '2026-11-01';
     olap.endDate = '2026-11-30';
   } else {
-    const end = new Date('2026-11-30');
-    const start = new Date(end);
-    start.setDate(end.getDate() - (preset === '7d' ? 6 : 29));
-    olap.startDate = start.toISOString().slice(0, 10);
-    olap.endDate = end.toISOString().slice(0, 10);
+    olap.startDate = '';
+    olap.endDate = '';
+    olap.dateRangePreset = preset;
   }
   scheduleAutoQuery();
 }
 
-function drillIntoValue(rawVal: string) {
+function clearDatePreset() {
+  olap.dateRangePreset = '';
+  scheduleAutoQuery();
+}
+
+function resolveNextDrillDim(currentDim: string, explicitTarget?: string): string | null {
+  if (explicitTarget && currentDimensions.value.some((d) => d.dim_code === explicitTarget)) {
+    return explicitTarget;
+  }
+  const curDimObj = currentDimensions.value.find((d) => d.dim_code === currentDim);
+  const hier = parseHierarchyList(curDimObj?.hierarchy_cfg || curDimObj?.hierarchy);
+  if (hier.length) {
+    const idx = hier.indexOf(currentDim);
+    const nextInHier = idx >= 0 ? hier[idx + 1] : hier.find((c) => c !== currentDim);
+    if (nextInHier && currentDimensions.value.some((d) => d.dim_code === nextInHier)) {
+      return nextInHier;
+    }
+  }
+  return unusedDimensions.value[0]?.dim_code || null;
+}
+
+function drillIntoValue(rawVal: string, targetDim?: string) {
   if (!rawVal || !olap.rowDims.length) return;
   const currentDim = olap.rowDims[0];
   const val = rawVal.split(' / ')[0];
-  const unusedDim = currentDimensions.value.find(
-    (d) => !olap.rowDims.includes(d.dim_code) && !olap.colDims.includes(d.dim_code)
-  );
-  if (!unusedDim) {
+  const nextDimCode = resolveNextDrillDim(currentDim, targetDim);
+  if (!nextDimCode) {
     Message.info('当前模型已无更多可下钻的剩余维度');
     return;
   }
   drillStack.value.push({ dim: currentDim, val, prevRowDims: [...olap.rowDims] });
   const existing = olap.filters.find((f) => f.dim === currentDim);
   if (existing) {
+    existing.op = 'IN';
     existing.values = [val];
     existing.value = val;
   } else {
-    olap.filters.push({ dim: currentDim, value: val, values: [val] });
+    olap.filters.push({ dim: currentDim, op: 'IN', value: val, valEnd: '', values: [val] });
   }
-  olap.rowDims = [unusedDim.dim_code];
+  olap.colDims = olap.colDims.filter((c) => c !== nextDimCode);
+  olap.rowDims = [nextDimCode];
   runOlapQuery();
 }
 
@@ -2042,6 +2154,16 @@ function drillBack() {
   runOlapQuery();
 }
 
+function drillBackTo(targetIdx: number) {
+  if (targetIdx < 0 || targetIdx >= drillStack.value.length) return;
+  while (drillStack.value.length > targetIdx) {
+    const popped = drillStack.value.pop()!;
+    olap.filters = olap.filters.filter((f) => !(f.dim === popped.dim && f.value === popped.val));
+    olap.rowDims = popped.prevRowDims;
+  }
+  runOlapQuery();
+}
+
 function onModelChange() {
   const ds = currentDataset.value;
   if (!ds) return;
@@ -2050,9 +2172,13 @@ function onModelChange() {
   olap.rowDims = dims.slice(0, 1);
   olap.colDims = dims.length > 1 ? [dims[1]] : [];
   olap.metrics = mts.slice(0, 2);
+  olap.adHocMetrics = [];
+  olap.metricFormats = {};
   olap.filters = [];
+  olap.filterLogic = 'AND';
   olap.having = [];
   drillStack.value = [];
+  drillthroughState.visible = false;
   runOlapQuery();
 }
 
@@ -2061,152 +2187,495 @@ function resetOlap() {
 }
 
 watch(
-  () => [olap.timeGranularity, olap.compareType, olap.orderBy, olap.orderDir, olap.limit, simRole.value, simRegion.value],
+  () => [
+    olap.timeGranularity,
+    olap.compareType,
+    olap.orderBy,
+    olap.orderDir,
+    olap.limit,
+    simRole.value,
+    simRegion.value,
+    tableCalcMode.value,
+    pivotTrueTotals.value,
+  ],
   () => scheduleAutoQuery()
 );
 
+watch(activeVisualMetric, () => {
+  if (tableCalcMode.value !== 'none') scheduleAutoQuery();
+});
+
+function buildCurrentQueryPayload() {
+  const normalizedFilters = olap.filters.map((f) => ({
+    dim: f.dim,
+    op: f.op,
+    value: f.value,
+    values: normalizeFilterValues(f),
+  }));
+  const hasPivotCross =
+    (olap.rowDims.length > 0 && olap.colDims.length > 0) || olap.rowDims.length >= 2;
+  const effRowDims =
+    olap.colDims.length > 0
+      ? olap.rowDims
+      : olap.rowDims.length >= 2
+        ? olap.rowDims.slice(0, -1)
+        : olap.rowDims;
+  const effColDims =
+    olap.colDims.length > 0
+      ? olap.colDims
+      : olap.rowDims.length >= 2
+        ? [olap.rowDims[olap.rowDims.length - 1]]
+        : [];
+
+  const tableCalcs: TableCalcSpec[] = [];
+  const calcMetric = activeVisualMetric.value || olap.metrics[0];
+  if (tableCalcMode.value !== 'none' && calcMetric) {
+    if (tableCalcMode.value === 'rank') {
+      tableCalcs.push({ type: 'RANK', metric: calcMetric, orderBy: calcMetric, orderDir: 'DESC', alias: '_calc_rank' });
+    } else if (tableCalcMode.value === 'running') {
+      tableCalcs.push({
+        type: 'RUNNING_SUM',
+        metric: calcMetric,
+        orderBy: olap.orderBy || calcMetric,
+        orderDir: (olap.orderDir as 'ASC' | 'DESC') || 'DESC',
+        alias: '_calc_running',
+      });
+    } else if (tableCalcMode.value === 'share') {
+      tableCalcs.push({ type: 'PCT_OF_TOTAL', metric: calcMetric, alias: '_calc_share' });
+    }
+  }
+
+  const enableTrueTotals =
+    pivotTrueTotals.value && hasPivotCross && !olap.compareType && tableCalcs.length === 0;
+
+  return buildMetricQueryPayload({
+    ...olap,
+    rowDims: effRowDims,
+    colDims: effColDims,
+    filters: normalizedFilters,
+    filterLogic: olap.filterLogic,
+    pivotTotalMode: enableTrueTotals ? 'BOTH' : 'NONE',
+    tableCalcs: tableCalcs.length ? tableCalcs : undefined,
+    having: olap.having.filter((h) => h.metric && h.value !== undefined) as any,
+  });
+}
+
+// 画布临时计算字段状态与弹窗
+const adHocModalVisible = ref(false);
+const adHocForm = reactive({
+  mode: 'expr' as 'expr' | 'agg',
+  code: '',
+  label: '',
+  expr: '',
+  aggType: 'COUNT_DISTINCT' as 'SUM' | 'AVG' | 'COUNT' | 'COUNT_DISTINCT' | 'MAX' | 'MIN',
+  field: '',
+});
+
+function openAdHocMetricModal() {
+  adHocForm.code = `calc_${olap.adHocMetrics.length + 1}`;
+  adHocForm.label = '';
+  adHocForm.expr = '';
+  adHocForm.field = currentDimensions.value[0]?.dim_code || '';
+  adHocModalVisible.value = true;
+}
+
+function confirmAddAdHocMetric() {
+  const code = adHocForm.code.trim();
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(code)) {
+    Message.warning('字段英文编码须以字母或下划线开头，仅含字母/数字/下划线');
+    return;
+  }
+  const label = adHocForm.label.trim() || code;
+  if (adHocForm.mode === 'expr') {
+    if (!adHocForm.expr.trim()) {
+      Message.warning('请输入计算公式');
+      return;
+    }
+    olap.adHocMetrics.push({ code, label, expr: adHocForm.expr.trim() });
+  } else {
+    if (!adHocForm.field.trim()) {
+      Message.warning('请选择或输入聚合目标字段');
+      return;
+    }
+    olap.adHocMetrics.push({ code, label, aggType: adHocForm.aggType, field: adHocForm.field.trim() });
+  }
+  adHocModalVisible.value = false;
+  runOlapQuery();
+}
+
+function removeAdHocMetric(idx: number) {
+  olap.adHocMetrics.splice(idx, 1);
+  scheduleAutoQuery();
+}
+
+// 画布计算字段一键沉淀为正式语义指标
+const promoteModalVisible = ref(false);
+const promoteSaving = ref(false);
+const promoteForm = reactive({
+  sourceIdx: -1,
+  sourceCode: '',
+  metricCode: '',
+  metricName: '',
+  metricType: 'COMPOSITE' as 'ATOMIC' | 'DERIVED' | 'COMPOSITE',
+  aggType: 'EXPR',
+  formulaExpr: '',
+  unit: '',
+  bizCaliber: '',
+});
+
+function buildFormalFormulaFromAdHoc(am: AdHocMetricSpec): { formulaExpr: string; metricType: 'ATOMIC' | 'DERIVED' | 'COMPOSITE'; aggType: string } {
+  if (am.expr && am.expr.trim()) {
+    let expr = am.expr.trim();
+    const knownCodes = currentMetrics.value
+      .map((m) => String(m.metric_code || ''))
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    for (const code of knownCodes) {
+      const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      // 将尚未包裹在 {{...}} 中的已知指标编码统一升级为 {{metric_code}}
+      expr = expr.replace(new RegExp(`(?<!\\{\\{\\s*)\\b${escaped}\\b(?!\\s*\\}\\})`, 'g'), `{{${code}}}`);
+    }
+    return { formulaExpr: expr, metricType: 'COMPOSITE', aggType: 'EXPR' };
+  }
+  const agg = String(am.aggType || 'SUM').toUpperCase();
+  const field = String(am.field || '').trim();
+  const matchedDim = currentDimensions.value.find((d) => d.dim_code === field);
+  const colExpr = matchedDim?.sql_expr ? String(matchedDim.sql_expr) : (field.includes('.') ? field : `t.${field}`);
+  const formulaExpr = agg === 'COUNT_DISTINCT' ? `COUNT(DISTINCT ${colExpr})` : `${agg}(${colExpr})`;
+  return { formulaExpr, metricType: 'ATOMIC', aggType: agg };
+}
+
+function openPromoteAdHocModal(am: AdHocMetricSpec, idx: number) {
+  const { formulaExpr, metricType, aggType } = buildFormalFormulaFromAdHoc(am);
+  promoteForm.sourceIdx = idx;
+  promoteForm.sourceCode = am.code;
+  promoteForm.metricCode = am.code;
+  promoteForm.metricName = am.label || am.code;
+  promoteForm.metricType = metricType;
+  promoteForm.aggType = aggType;
+  promoteForm.formulaExpr = formulaExpr;
+  promoteForm.unit = '';
+  promoteForm.bizCaliber = `由自助分析画布计算字段「${am.label || am.code}」沉淀`;
+  promoteModalVisible.value = true;
+}
+
+async function confirmPromoteAdHocMetric() {
+  const code = promoteForm.metricCode.trim();
+  const name = promoteForm.metricName.trim();
+  const formulaExpr = promoteForm.formulaExpr.trim();
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(code)) {
+    Message.warning('正式指标编码须以字母或下划线开头，仅含字母/数字/下划线');
+    return;
+  }
+  if (!name || !formulaExpr) {
+    Message.warning('请填写正式指标名称与公式');
+    return;
+  }
+  promoteSaving.value = true;
+  try {
+    await dmpApi.saveMetric({
+      metricCode: code,
+      metricName: name,
+      metricType: promoteForm.metricType,
+      domainCode: currentDataset.value?.domain_code || 'trade',
+      modelCode: olap.modelCode,
+      aggType: promoteForm.aggType,
+      formulaExpr,
+      unit: promoteForm.unit.trim(),
+      formatPattern: '#,##0.00',
+      bizCaliber: promoteForm.bizCaliber.trim(),
+      techOwner: 'data_team',
+      bizOwner: 'biz_ops',
+      status: 'published',
+      changeLog: '自助分析画布一键沉淀为正式指标',
+    });
+    const dsRes = await dmpApi.listDatasets();
+    datasets.value = dsRes.items || [];
+
+    const oldCode = promoteForm.sourceCode;
+    if (promoteForm.sourceIdx >= 0 && promoteForm.sourceIdx < olap.adHocMetrics.length) {
+      olap.adHocMetrics.splice(promoteForm.sourceIdx, 1);
+    } else {
+      olap.adHocMetrics = olap.adHocMetrics.filter((item) => item.code !== oldCode);
+    }
+    if (!olap.metrics.includes(code)) {
+      olap.metrics.push(code);
+    }
+    if (oldCode && oldCode !== code && olap.metricFormats[oldCode]) {
+      const nextFormats = { ...olap.metricFormats, [code]: olap.metricFormats[oldCode] };
+      delete nextFormats[oldCode];
+      olap.metricFormats = nextFormats;
+    }
+    if (olap.orderBy === oldCode) {
+      olap.orderBy = code;
+    }
+    promoteModalVisible.value = false;
+    Message.success(`已沉淀为正式指标「${name}」并切换至指标架`);
+    await runOlapQuery();
+  } catch (e: any) {
+    Message.error(e.message || '沉淀正式指标失败');
+  } finally {
+    promoteSaving.value = false;
+  }
+}
+
+// 慢查询中止
+let activeQueryAbort: AbortController | null = null;
+let activeQueryTraceId = '';
+
+async function cancelActiveQuery() {
+  const traceId = activeQueryTraceId;
+  activeQueryAbort?.abort();
+  activeQueryAbort = null;
+  if (traceId) {
+    try {
+      await dmpApi.cancelMetricQuery(traceId);
+    } catch {
+      // ignore
+    }
+  }
+  loading.value = false;
+  Message.info('已中止当前多维查询并释放执行资源');
+}
+
 async function runOlapQuery() {
-  if (!olap.modelCode || !olap.metrics.length) {
+  if (!olap.modelCode || (!olap.metrics.length && !olap.adHocMetrics.length)) {
     Message.warning('请先选择数据模型和至少一个指标');
     return;
   }
+  if (activeQueryAbort) {
+    activeQueryAbort.abort();
+  }
+  const controller = new AbortController();
+  const traceId = `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  activeQueryAbort = controller;
+  activeQueryTraceId = traceId;
+
+  pushUndoSnapshot();
   loading.value = true;
   try {
-    const headers: Record<string, string> = {};
-    if (simRole.value) headers['X-User-Role'] = encodeURIComponent(simRole.value);
-    if (simRole.value === 'regional_manager' && simRegion.value) {
-      headers['X-User-Region'] = encodeURIComponent(simRegion.value);
-    }
-    const payload = buildMetricQueryPayload({
-      ...olap,
-      having: olap.having.filter((h) => h.metric && h.value !== undefined) as any,
-    });
-    const res = await dmpApi.queryMetrics(payload, headers);
+    const headers = { ...buildRoleHeaders(), 'X-Trace-Id': traceId };
+    const res = await dmpApi.queryMetrics(buildCurrentQueryPayload(), headers, controller.signal);
+    if (activeQueryTraceId !== traceId) return;
     queryRows.value = res.rows || [];
     queryMeta.value = res.meta;
     if (!pivotData.value && resultTab.value === 'pivot') {
       resultTab.value = 'table';
     }
   } catch (e: any) {
+    if (controller.signal.aborted) return;
     Message.error(e.message || '多维查询失败');
   } finally {
-    loading.value = false;
-  }
-}
-
-// SQL Mode helpers
-function loadSqlHistory(): SqlHistoryItem[] {
-  try {
-    const raw = localStorage.getItem(SQL_HISTORY_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function pushSqlHistory(item: SqlHistoryItem) {
-  sqlHistory.value = [item, ...sqlHistory.value.filter((h) => h.sql !== item.sql)].slice(0, 20);
-  localStorage.setItem(SQL_HISTORY_KEY, JSON.stringify(sqlHistory.value));
-}
-
-async function loadSqlSchemaTables() {
-  if (!sqlDsCode.value) return;
-  expandedSqlTable.value = '';
-  try {
-    const res = await dmpApi.introspectTables(sqlDsCode.value);
-    sqlTables.value = res.items || [];
-  } catch {
-    sqlTables.value = [];
-  }
-}
-
-async function toggleSqlTableExpand(tb: string) {
-  if (expandedSqlTable.value === tb) {
-    expandedSqlTable.value = '';
-    return;
-  }
-  expandedSqlTable.value = tb;
-  if (!sqlTableColsMap[tb]) {
-    try {
-      const res = await dmpApi.introspectColumns(sqlDsCode.value, tb);
-      sqlTableColsMap[tb] = (res.items || []).map((c: any) => ({
-        name: String(c.column_name || c.COLUMN_NAME || c.columnName || ''),
-        type: String(c.data_type || c.DATA_TYPE || c.dataType || ''),
-      })).filter((c) => c.name);
-    } catch {
-      sqlTableColsMap[tb] = [];
+    if (activeQueryTraceId === traceId) {
+      loading.value = false;
+      activeQueryAbort = null;
+      activeQueryTraceId = '';
     }
   }
 }
 
-function insertSqlToken(token: string) {
-  sqlText.value = sqlText.value ? `${sqlText.value} ${token}` : token;
+// 底部分屏单元格明细穿透（无遮挡、可拖拽高度、点击其他单元格自动联动刷新）
+const drillthroughState = reactive({
+  visible: false,
+  maximized: false,
+  height: 290,
+  loading: false,
+  showSql: false,
+  limit: 200,
+  metricLabel: '',
+  cellValue: undefined as number | undefined,
+  contextTags: [] as Array<{ label: string; value: string }>,
+  lastPayload: null as CellDrillthroughPayload | null,
+  rows: [] as any[],
+  meta: null as { rowCount: number; durationMs: number; compiledSql: string } | null,
+});
+
+const drillthroughColumns = computed(() =>
+  drillthroughState.rows.length ? Object.keys(drillthroughState.rows[0]) : []
+);
+
+function startResizeDrillthrough(ev: MouseEvent) {
+  const startY = ev.clientY;
+  const startH = drillthroughState.height;
+  drillthroughState.maximized = false;
+  const onMove = (e: MouseEvent) => {
+    const delta = startY - e.clientY;
+    drillthroughState.height = Math.max(180, Math.min(560, startH + delta));
+  };
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
 }
 
-function onSqlKeydown(e: KeyboardEvent) {
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-    e.preventDefault();
-    runAdhocSql();
+async function executeCellDrillthrough(payload: CellDrillthroughPayload) {
+  drillthroughState.loading = true;
+  drillthroughState.rows = [];
+  drillthroughState.meta = null;
+  try {
+    const cellPredicates: Array<{ dim: string; op: FilterOperator; values?: string[] }> = [];
+    payload.rowDimCodes.forEach((dim, idx) => {
+      const v = payload.rowValues[idx];
+      if (v === undefined) return;
+      cellPredicates.push(
+        v === '空' ? { dim, op: 'IS_NULL' } : { dim, op: 'EQ', values: [v] }
+      );
+    });
+    payload.colDimCodes.forEach((dim, idx) => {
+      const v = payload.colValues[idx];
+      if (v === undefined) return;
+      cellPredicates.push(
+        v === '空' ? { dim, op: 'IS_NULL' } : { dim, op: 'EQ', values: [v] }
+      );
+    });
+
+    const normalizedFilters = olap.filters.map((f) => ({
+      dim: f.dim,
+      op: f.op,
+      value: f.value,
+      values: normalizeFilterValues(f),
+    }));
+    const baseTree = buildFilterTree(normalizedFilters, olap.filterLogic);
+    const children: any[] = [];
+    if (baseTree) children.push(baseTree);
+    for (const p of cellPredicates) children.push(p);
+    const mergedTree = children.length === 1 ? children[0] : children.length > 1 ? { logic: 'AND', children } : undefined;
+
+    const res = await dmpApi.drillthroughMetrics(
+      {
+        modelCode: olap.modelCode,
+        startDate: olap.dateRangePreset ? undefined : olap.startDate || undefined,
+        endDate: olap.dateRangePreset ? undefined : olap.endDate || undefined,
+        dateRangePreset: olap.dateRangePreset || undefined,
+        filterTree: mergedTree,
+        limit: drillthroughState.limit,
+      },
+      buildRoleHeaders()
+    );
+    drillthroughState.rows = res.rows || [];
+    drillthroughState.meta = res.meta || null;
+  } catch (e: any) {
+    Message.error(e.message || '明细穿透查询失败');
+  } finally {
+    drillthroughState.loading = false;
   }
 }
 
-function replayHistory(item: SqlHistoryItem) {
-  sqlDsCode.value = item.dsCode;
-  sqlText.value = item.sql;
-  sqlResultTab.value = 'result';
-  runAdhocSql();
-}
-
-function resolveParameterizedSql(raw: string): string {
-  return raw.replace(/\$\{([a-zA-Z0-9_]+)\}/g, (_, name) => {
-    const val = (sqlParamValues[name] ?? '').trim();
-    return val.replace(/'/g, "''");
+function openCellDrillthrough(payload: CellDrillthroughPayload) {
+  drillthroughState.lastPayload = payload;
+  drillthroughState.metricLabel = metricNameMap.value[payload.metric] || payload.metric;
+  drillthroughState.cellValue = payload.value;
+  const tags: Array<{ label: string; value: string }> = [];
+  payload.rowDimCodes.forEach((d, idx) => {
+    tags.push({ label: dimNameMap.value[d] || d, value: payload.rowValues[idx] ?? '空' });
   });
+  payload.colDimCodes.forEach((d, idx) => {
+    tags.push({ label: dimNameMap.value[d] || d, value: payload.colValues[idx] ?? '空' });
+  });
+  drillthroughState.contextTags = tags;
+  drillthroughState.showSql = false;
+  drillthroughState.visible = true;
+  executeCellDrillthrough(payload);
 }
 
-async function runAdhocSql() {
-  if (!sqlDsCode.value || !sqlText.value.trim()) {
-    Message.warning('请选择数据源并输入 SELECT 语句');
+function onPivotCellSelect(payload: CellDrillthroughPayload) {
+  // 若底部分屏已打开，单击其他单元格时自动静默刷新底部分屏明细，避免遮挡与重复点击
+  if (drillthroughState.visible && (!isReadOnlyReport.value || publishOptions.allowDrillthrough)) {
+    openCellDrillthrough(payload);
+  }
+}
+
+const VIZ_TABLE_ITEMS: Array<{ id: 'pivot' | 'table'; tab: 'pivot' | 'table'; label: string; fullTitle: string }> = [
+  { id: 'pivot', tab: 'pivot', label: '交叉表', fullTitle: '交叉透视表' },
+  { id: 'table', tab: 'table', label: '明细表', fullTitle: '明细数据表' },
+];
+
+const VIZ_CHART_ITEMS: Array<{ kind: OlapChartKind; label: string; fullTitle: string }> = [
+  { kind: 'bar', label: '柱状图', fullTitle: '柱状图' },
+  { kind: 'bar_stack', label: '堆叠柱', fullTitle: '堆叠柱状图' },
+  { kind: 'hbar', label: '条形图', fullTitle: '水平条形图' },
+  { kind: 'line', label: '折线图', fullTitle: '折线图' },
+  { kind: 'area', label: '面积图', fullTitle: '堆叠面积图' },
+  { kind: 'donut', label: '环形图', fullTitle: '环形图' },
+  { kind: 'combo', label: '组合图', fullTitle: '双轴柱折组合图' },
+  { kind: 'scatter', label: '散点图', fullTitle: '散点相关性图' },
+  { kind: 'funnel', label: '漏斗图', fullTitle: '转化漏斗图' },
+  { kind: 'heatmap', label: '热力图', fullTitle: '二维矩阵热力图' },
+];
+
+const currentVizTitle = computed(() => {
+  if (resultTab.value === 'pivot') return '交叉透视表';
+  if (resultTab.value === 'table') return '明细数据表';
+  return VIZ_CHART_ITEMS.find((i) => i.kind === chartKind.value)?.fullTitle || '多维图表';
+});
+
+function isVizActive(tab: 'pivot' | 'table' | 'chart', kind?: OlapChartKind): boolean {
+  if (tab === 'chart') return resultTab.value === 'chart' && chartKind.value === kind;
+  return resultTab.value === tab;
+}
+
+function selectVizTab(tab: 'pivot' | 'table' | 'chart', kind?: OlapChartKind) {
+  resultTab.value = tab;
+  if (tab === 'chart' && kind) {
+    chartKind.value = kind;
+  }
+}
+
+function onPivotSortChange(field: string, dir: 'ASC' | 'DESC' | '') {
+  olap.orderBy = field || '';
+  olap.orderDir = dir || 'DESC';
+  scheduleAutoQuery();
+}
+
+function onPivotCellContextAction(action: CellContextActionType, payload: CellDrillthroughPayload) {
+  if (action === 'drill') {
+    const val = payload.rowValues[0];
+    if (val) drillIntoValue(val);
     return;
   }
-  const resolvedSql = resolveParameterizedSql(sqlText.value.trim());
-  sqlLoading.value = true;
-  const t0 = performance.now();
-  try {
-    const res: any = await dmpApi.queryDatasource(sqlDsCode.value, resolvedSql);
-    sqlRows.value = res.rows || [];
-    sqlAutoLimited.value = Boolean(res.autoLimited);
-    sqlAppliedLimit.value = res.appliedLimit || null;
-    sqlResultTab.value = 'result';
-    pushSqlHistory({
-      time: new Date().toLocaleTimeString(),
-      dsCode: sqlDsCode.value,
-      sql: resolvedSql,
-      rowCount: res.rowCount || 0,
-      durationMs: Math.round(performance.now() - t0),
-    });
-    Message.success(`查询成功，返回 ${res.rowCount} 行${res.autoLimited ? `（已自动加 LIMIT ${res.appliedLimit} 保护）` : ''}`);
-  } catch (e: any) {
-    Message.error(e.message || 'SQL 执行失败');
-  } finally {
-    sqlLoading.value = false;
+  if (action === 'include' || action === 'exclude') {
+    const op: FilterOperator = action === 'include' ? 'EQ' : 'NE';
+    const dim = payload.rowDimCodes[0];
+    const val = payload.rowValues[0];
+    if (!dim || !val) return;
+    olap.filters.push({ dim, op, value: val, valEnd: '', values: val });
+    Message.success(action === 'include' ? `已添加筛选：仅看 ${val}` : `已添加筛选：排除 ${val}`);
+    runOlapQuery();
   }
+}
+
+function reloadDrillthrough() {
+  if (drillthroughState.lastPayload) {
+    executeCellDrillthrough(drillthroughState.lastPayload);
+  }
+}
+
+function exportDrillthroughCsv() {
+  if (!drillthroughState.rows.length) return;
+  downloadCsv(drillthroughState.rows, `${olap.modelCode}_drillthrough.csv`);
+  Message.success('已导出穿透明细 CSV');
 }
 
 function openSaveAppModal() {
-  saveForm.name = `${currentDataset.value?.model_name || olap.modelCode} - 多维分析`;
-  saveForm.description = `维度：${[...olap.rowDims, ...olap.colDims].map((d) => dimNameMap.value[d] || d).join(' × ')}；指标：${olap.metrics.map((m) => metricNameMap.value[m] || m).join('、')}`;
+  saveForm.name = reportMeta.name || `${currentDataset.value?.model_name || olap.modelCode} - 多维分析`;
+  saveForm.description =
+    reportMeta.description ||
+    `维度：${[...olap.rowDims, ...olap.colDims].map((d) => dimNameMap.value[d] || d).join(' × ')}；指标：${olap.metrics.map((m) => metricNameMap.value[m] || m).join('、')}`;
   saveForm.chartType = pivotData.value ? 'pivot' : chartKind.value === 'line' ? 'line' : 'bar';
   saveModalVisible.value = true;
 }
 
-function confirmSaveApp() {
+async function confirmSaveApp() {
   if (!saveForm.name.trim()) {
     Message.warning('请输入应用名称');
     return;
   }
+  const appId = currentAppId.value || `app_${Date.now()}`;
   const app: SavedDataApp = {
-    id: `app_${Date.now()}`,
+    id: appId,
+    shortCode: currentShortCode.value || undefined,
     name: saveForm.name.trim(),
     description: saveForm.description.trim(),
     chartType: saveForm.chartType,
@@ -2214,10 +2683,20 @@ function confirmSaveApp() {
     rowDims: [...olap.rowDims],
     colDims: [...olap.colDims],
     metrics: [...olap.metrics],
-    filters: olap.filters.map((f) => ({ dim: f.dim, value: f.value })),
+    adHocMetrics: [...olap.adHocMetrics],
+    metricFormats: JSON.parse(JSON.stringify(olap.metricFormats)),
+    publishMode: 'DRAFT',
+    filterLogic: olap.filterLogic,
+    filters: olap.filters.map((f) => ({
+      dim: f.dim,
+      op: f.op,
+      value: f.value,
+      values: normalizeFilterValues(f),
+    })),
     having: olap.having.filter((h) => h.metric && h.value !== undefined) as any,
     startDate: olap.startDate,
     endDate: olap.endDate,
+    dateRangePreset: olap.dateRangePreset || '',
     timeGranularity: olap.timeGranularity || '',
     compareType: olap.compareType || '',
     orderBy: olap.orderBy || '',
@@ -2225,9 +2704,12 @@ function confirmSaveApp() {
     limit: olap.limit,
     updatedAt: new Date().toISOString().slice(0, 10),
   };
-  saveDataApp(app);
+  await saveDataAppRemote(dmpApi, app);
+  currentAppId.value = appId;
+  reportMeta.name = app.name;
+  reportMeta.description = app.description;
   saveModalVisible.value = false;
-  Message.success('已保存至「应用中心」');
+  Message.success('已持久化保存草稿至服务端「数据看板」');
 }
 
 function downloadCsv(rows: any[], filename: string) {
@@ -2250,16 +2732,12 @@ async function exportStreamCsv() {
   if (!olap.modelCode || !olap.metrics.length) return;
   exportingStream.value = true;
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (simRole.value) headers['X-User-Role'] = encodeURIComponent(simRole.value);
-    if (simRole.value === 'regional_manager' && simRegion.value) headers['X-User-Region'] = encodeURIComponent(simRegion.value);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', ...buildRoleHeaders() };
+    const streamPayload = { ...buildCurrentQueryPayload(), pivotTotalMode: undefined };
     const resp = await fetch('/api/v1/metrics/query/stream?format=csv', {
       method: 'POST',
       headers,
-      body: JSON.stringify(buildMetricQueryPayload({
-        ...olap,
-        having: olap.having.filter((h) => h.metric && h.value !== undefined) as any,
-      })),
+      body: JSON.stringify(streamPayload),
     });
     if (!resp.ok) throw new Error(`流式导出失败 (${resp.status})`);
     const blob = await resp.blob();
@@ -2278,53 +2756,6 @@ async function exportStreamCsv() {
   }
 }
 
-function exportSqlCsv() {
-  downloadCsv(sqlRows.value, `${sqlDsCode.value}_sql.csv`);
-}
-
-function exportPivotCsv() {
-  const pd = pivotData.value;
-  if (!pd) return;
-  const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const colHeaders: string[] = [];
-  for (const ck of pd.colKeys) {
-    for (const m of pd.metrics) {
-      colHeaders.push(esc(pd.metrics.length > 1 ? `${ck} · ${metricNameMap.value[m] || m}` : ck));
-    }
-  }
-  for (const m of pd.metrics) {
-    colHeaders.push(esc(pd.metrics.length > 1 ? `行汇总 · ${metricNameMap.value[m] || m}` : '行汇总'));
-  }
-  const header = [esc(`${pd.rowLabel} \\ ${pd.colLabel}`), ...colHeaders].join(',');
-  const body: string[] = [];
-  for (const grp of pd.groups) {
-    for (const child of grp.children) {
-      const cells: string[] = [];
-      for (const ck of pd.colKeys) {
-        for (const m of pd.metrics) cells.push(esc(child.cells[ck]?.[m] ?? 0));
-      }
-      for (const m of pd.metrics) cells.push(esc(child.rowTotals[m] ?? 0));
-      body.push([esc(child.rk), ...cells].join(','));
-    }
-  }
-  const footerCells: string[] = [];
-  for (const ck of pd.colKeys) {
-    for (const m of pd.metrics) footerCells.push(esc(pd.colTotals[ck]?.[m] ?? 0));
-  }
-  for (const m of pd.metrics) footerCells.push(esc(pd.grandTotals[m] ?? 0));
-  const footer = [esc('列汇总'), ...footerCells].join(',');
-
-  const csv = '\uFEFF' + [header, ...body, footer].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${olap.modelCode}_pivot_multi.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
-  Message.success('已原样导出多指标二维交叉透视表（含行列汇总与总计）');
-}
-
 async function copyCompiledSql() {
   if (!queryMeta.value?.compiledSql) return;
   await navigator.clipboard.writeText(queryMeta.value.compiledSql);
@@ -2333,33 +2764,13 @@ async function copyCompiledSql() {
 
 function applyInitialApp(app: SavedDataApp) {
   mode.value = 'olap';
-  olap.modelCode = app.modelCode;
-  olap.rowDims = [...app.rowDims];
-  olap.colDims = [...app.colDims];
-  olap.metrics = [...app.metrics];
-  olap.filters = (app.filters || []).map((f) => ({
-    dim: f.dim,
-    value: f.value,
-    values: f.value ? f.value.split(',').map((s) => s.trim()).filter(Boolean) : [],
-  }));
-  olap.having = (app.having || []).map((h) => ({ metric: h.metric, op: h.op, value: Number(h.value) }));
-  olap.startDate = app.startDate || '';
-  olap.endDate = app.endDate || '';
-  olap.timeGranularity = app.timeGranularity || '';
-  olap.compareType = app.compareType || '';
-  olap.orderBy = app.orderBy || '';
-  olap.orderDir = app.orderDir || 'DESC';
-  olap.limit = app.limit || 500;
-  if (app.chartType === 'line') {
-    resultTab.value = 'chart';
-    chartKind.value = 'line';
-  } else if (app.chartType === 'bar') {
-    resultTab.value = 'chart';
-    chartKind.value = 'bar';
-  } else if (app.chartType === 'table') {
-    resultTab.value = 'table';
-  } else {
-    resultTab.value = 'pivot';
+  const asReadOnly = app.publishMode === 'PUBLISHED';
+  applyRestoredState(app, { asReadOnlyReport: asReadOnly });
+  if (!asReadOnly) {
+    currentAppId.value = app.id || '';
+    currentShortCode.value = app.shortCode || '';
+    reportMeta.name = app.name || '';
+    reportMeta.description = app.description || '';
   }
 }
 
@@ -2374,23 +2785,25 @@ watch(
 );
 
 onMounted(async () => {
+  window.addEventListener('keydown', onGlobalKeydown);
   try {
     const [dsRes, srcRes] = await Promise.all([dmpApi.listDatasets(), dmpApi.listDatasources()]);
     datasets.value = dsRes.items || [];
     datasources.value = srcRes.items || [];
-    if (datasources.value.length && !datasources.value.some((d) => d.code === sqlDsCode.value)) {
-      sqlDsCode.value = datasources.value[0].code;
-    }
-    const restored = props.allowHashRestore !== false ? tryRestoreFromHash() : false;
+    const restored = props.allowHashRestore !== false ? await tryRestoreFromHash() : false;
     if (!restored && props.initialApp) {
       applyInitialApp(props.initialApp);
     } else if (!restored && datasets.value.length && !datasets.value.some((d) => d.model_code === olap.modelCode)) {
       olap.modelCode = datasets.value[0].model_code;
     }
-    await Promise.all([runOlapQuery(), loadSqlSchemaTables()]);
+    await runOlapQuery();
   } catch (e: any) {
     Message.error(e.message || '加载语义模型目录失败');
   }
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown);
 });
 </script>
 
@@ -2404,17 +2817,49 @@ onMounted(async () => {
   flex-wrap: wrap;
   gap: 8px;
 }
-.olap-layout,
-.sql-layout {
+.report-viewer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+  gap: 10px;
+  border-left: 4px solid #00b42a;
+}
+.rv-title-area {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rv-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rv-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--dmp-text);
+}
+.rv-desc {
+  font-size: 12.5px;
+  color: var(--dmp-text-secondary);
+}
+.report-viewer-filters {
+  padding: 10px 16px;
+  margin-bottom: 10px;
+}
+.olap-layout {
   display: flex;
   gap: 12px;
   align-items: flex-start;
 }
-.olap-sidebar,
-.sql-sidebar {
-  width: 226px;
+.olap-sidebar {
+  width: 244px;
   flex-shrink: 0;
-  padding: 12px;
+  padding: 14px;
 }
 .drag-hint {
   font-size: 11px;
@@ -2441,6 +2886,55 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.dim-folder-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.dim-folder-header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dmp-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.dim-folder-header:hover {
+  background: var(--dmp-surface-subtle);
+  color: var(--dmp-text);
+}
+.dim-folder-caret {
+  width: 10px;
+  font-size: 11px;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+.dim-folder-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dim-folder-count {
+  font-size: 10.5px;
+  font-weight: 500;
+  opacity: 0.65;
+}
+.dim-folder-items {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-left: 8px;
 }
 .field-item {
   display: flex;
@@ -2501,161 +2995,250 @@ onMounted(async () => {
   display: flex;
   gap: 3px;
   flex-shrink: 0;
+  opacity: 0;
+  max-width: 0;
+  overflow: hidden;
+  transition: opacity 0.15s ease, max-width 0.15s ease;
+}
+.field-item:hover .field-actions,
+.field-item.active .field-actions {
+  opacity: 1;
+  max-width: 96px;
 }
 .mini-chip-btn {
   border: 1px solid var(--dmp-border);
   background: var(--dmp-surface);
   color: var(--dmp-text-secondary);
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 4px;
+  font-size: 12px;
+  height: 24px;
+  min-width: 26px;
+  padding: 0 7px;
+  border-radius: 5px;
   cursor: pointer;
-  line-height: 1.4;
+  line-height: 22px;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.mini-chip-btn:hover {
+  border-color: #2563eb;
+  color: #2563eb;
 }
 .mini-chip-btn.on {
-  background: #165dff;
-  border-color: #165dff;
+  background: #2563eb;
+  border-color: #2563eb;
   color: #fff;
 }
 .mini-chip-btn.col-btn.on {
-  background: #722ed1;
-  border-color: #722ed1;
+  background: #6d28d9;
+  border-color: #6d28d9;
   color: #fff;
 }
-.olap-main,
-.sql-main {
+.olap-main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
-.shelf-card {
-  padding: 10px 12px;
-}
-.shelf-grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-.shelf-box {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 7px 9px;
-  border-radius: 7px;
-  background: var(--dmp-bg);
-  border: 1px solid var(--dmp-border);
-  min-height: 54px;
-  transition: background 0.15s ease, outline 0.15s ease;
-}
-.shelf-box-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--dmp-text-secondary);
-}
-.drop-zone.drop-over {
-  background: rgba(22, 93, 255, 0.08);
-  outline: 1.5px dashed #165dff;
-}
-.draggable-pill {
-  cursor: grab;
-}
-.shelf-pills {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-}
-.shelf-placeholder {
-  font-size: 11.5px;
-  color: var(--dmp-text-secondary);
-  opacity: 0.65;
-}
-.shelf-filters-inline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--dmp-border);
-}
-.filter-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: var(--dmp-surface-subtle);
-  border: 1px solid var(--dmp-border);
-}
-.filter-eq {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--dmp-text-secondary);
-}
-.drill-bar,
-.sql-params-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin: 6px 0 0;
-  padding: 5px 10px;
-  border-radius: 6px;
-  background: rgba(22, 93, 255, 0.06);
-}
-.olap-controls {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--dmp-border);
-}
 .ctrl-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 .ctrl-label {
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--dmp-text-secondary);
+  white-space: nowrap;
 }
 .result-card {
-  padding: 12px 16px;
-  min-height: 520px;
+  padding: 14px 18px;
+  min-height: 540px;
+  display: flex;
+  flex-direction: column;
 }
-.result-summary-bar {
+.canvas-view-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--dmp-border);
+}
+.canvas-view-heading {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
-  padding: 6px 10px;
-  margin-bottom: 10px;
-  border-radius: 7px;
+}
+.canvas-view-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+.canvas-view-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dmp-text);
+}
+.canvas-view-model {
+  font-size: 12px;
+  color: var(--dmp-text-secondary);
+  padding: 1px 8px;
+  border-radius: 999px;
   background: var(--dmp-bg);
   border: 1px solid var(--dmp-border);
 }
-.rs-kpis {
+
+/* 右侧 Quick BI / FineBI 风格可视化切换栏 */
+.olap-viz-rail {
+  width: 162px;
+  flex-shrink: 0;
+  padding: 12px 10px;
+  position: sticky;
+  top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: width 0.18s ease, padding 0.18s ease;
+}
+.olap-viz-rail.collapsed {
+  width: 54px;
+  padding: 10px 7px;
+  align-items: center;
+}
+.viz-rail-header {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
+  justify-content: space-between;
+  width: 100%;
+  padding: 0 2px;
 }
-.rs-kpi-chip {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
-  font-size: 12px;
+.olap-viz-rail.collapsed .viz-rail-header {
+  justify-content: center;
+  padding: 0;
 }
-.rs-kpi-name {
-  color: var(--dmp-text-secondary);
-}
-.rs-kpi-val {
-  font-size: 14px;
-  font-weight: 700;
+.viz-rail-title {
+  font-size: 12.5px;
+  font-weight: 600;
   color: var(--dmp-text);
+  letter-spacing: 0.01em;
+}
+.viz-rail-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--dmp-border);
+  border-radius: 6px;
+  background: var(--dmp-surface, #ffffff);
+  color: var(--dmp-text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.viz-rail-toggle:hover {
+  border-color: #2563eb;
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.05);
+}
+.viz-rail-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+.viz-rail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+.viz-rail-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dmp-text-secondary);
+  padding: 0 2px;
+}
+.viz-rail-divider {
+  height: 1px;
+  width: 100%;
+  background: var(--dmp-border);
+}
+.viz-rail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.olap-viz-rail.collapsed .viz-rail-grid {
+  grid-template-columns: 1fr;
+  justify-items: center;
+}
+.viz-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 56px;
+  padding: 6px 4px;
+  border: 1px solid var(--dmp-border);
+  border-radius: 8px;
+  background: var(--dmp-surface-subtle, #f8fafc);
+  color: var(--dmp-text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.olap-viz-rail.collapsed .viz-tile {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+}
+.viz-tile:hover {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: var(--dmp-surface, #ffffff);
+  color: var(--dmp-text);
+}
+.viz-tile.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #2563eb;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.12);
+}
+.viz-tile-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.viz-tile-label {
+  font-size: 11.5px;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+.query-meta-quiet {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--dmp-text-secondary);
   font-variant-numeric: tabular-nums;
+}
+.meta-dot {
+  opacity: 0.45;
+}
+.meta-cache {
+  color: #2563eb;
+  font-weight: 500;
+}
+.meta-pruned {
+  color: #0f766e;
+  font-weight: 500;
+}
+.meta-warn {
+  color: #d97706;
+  font-weight: 600;
+  cursor: pointer;
 }
 .pivot-toolbar {
   display: flex;
@@ -2665,240 +3248,65 @@ onMounted(async () => {
   flex-wrap: wrap;
   gap: 8px;
 }
-.pivot-table-scroll {
-  overflow-x: auto;
-  border: 1px solid var(--dmp-border);
+.drillthrough-split-pane {
+  margin-top: 10px;
+  border: 1px solid rgba(22, 93, 255, 0.35);
   border-radius: 8px;
-}
-.pivot-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-}
-.pivot-table th,
-.pivot-table td {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--dmp-border);
-  border-right: 1px solid var(--dmp-border);
-  text-align: right;
-  white-space: nowrap;
-}
-.pivot-table thead th {
-  background: var(--dmp-surface-subtle);
-  font-weight: 600;
-  color: var(--dmp-text);
-}
-.pivot-corner,
-.pivot-row-head {
-  text-align: left !important;
-  font-weight: 600;
-  background: var(--dmp-surface-subtle);
-}
-.drill-link {
-  cursor: pointer;
-  color: #165dff;
-}
-.drill-link:hover {
-  text-decoration: underline;
-}
-.pivot-pct {
-  font-size: 10.5px;
-  color: var(--dmp-text-secondary);
-}
-.pivot-sub-th {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--dmp-text-secondary);
-}
-.pivot-group-row {
-  background: rgba(22, 93, 255, 0.03);
-}
-.pivot-group-head {
-  cursor: pointer;
-  color: #165dff;
-}
-.pivot-toggle-icon {
-  display: inline-block;
-  width: 14px;
-}
-.pivot-group-cnt {
-  margin-left: 4px;
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--dmp-text-secondary);
-}
-.pivot-group-cell {
-  font-weight: 600;
-  background: rgba(22, 93, 255, 0.03);
-}
-.pivot-total-col,
-.pivot-total-cell {
-  font-weight: 600;
-  background: rgba(22, 93, 255, 0.04);
-}
-.pivot-grand-total {
-  font-weight: 700;
-  color: #165dff;
-  background: rgba(22, 93, 255, 0.09);
-}
-.mini-bar-chart {
+  background: var(--dmp-surface);
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 6px 2px;
-}
-.mini-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-size: 12px;
-}
-.clickable-bar {
-  cursor: pointer;
-}
-.clickable-bar:hover .mini-bar-label {
-  color: #165dff;
-}
-.mini-bar-label {
-  width: 180px;
-  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--dmp-text-secondary);
+  box-shadow: 0 -2px 12px rgba(15, 23, 42, 0.06);
 }
-.mini-bar-track {
-  flex: 1;
-  height: 16px;
-  border-radius: 6px;
-  background: var(--dmp-surface-subtle);
-  overflow: hidden;
-}
-.mini-bar-fill {
-  height: 100%;
-  border-radius: 6px;
-  background: linear-gradient(90deg, #165dff, #0fc6c2);
-}
-.mini-bar-val {
-  width: 96px;
-  text-align: right;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.chart-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
-  margin-bottom: 6px;
-  font-size: 12px;
-}
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.legend-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.svg-line-wrap {
-  width: 100%;
-  padding: 6px 0;
-}
-.line-svg {
-  width: 100%;
-  height: 245px;
-  display: block;
-}
-.donut-layout {
+.dt-resize-handle {
+  height: 10px;
+  cursor: row-resize;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 32px;
-  padding: 12px 0;
+  background: rgba(22, 93, 255, 0.05);
+  border-bottom: 1px solid var(--dmp-border);
+  flex-shrink: 0;
+}
+.dt-resize-grip {
+  width: 36px;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(22, 93, 255, 0.35);
+}
+.dt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-}
-.donut-svg {
-  width: 240px;
-  height: 240px;
-}
-.donut-legend {
-  display: flex;
-  flex-direction: column;
   gap: 8px;
-  min-width: 260px;
-}
-.donut-legend-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-}
-.dl-name {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dl-pct {
-  width: 48px;
-  text-align: right;
-  font-weight: 600;
-  color: #165dff;
-}
-.dl-val {
-  width: 84px;
-  text-align: right;
-  color: var(--dmp-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-.sql-table-tree {
-  max-height: 520px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.sql-tree-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 5px 7px;
-  border-radius: 6px;
+  padding: 6px 12px;
   background: var(--dmp-surface-subtle);
-  cursor: pointer;
-  font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  border-bottom: 1px solid var(--dmp-border);
+  flex-shrink: 0;
 }
-.sql-tb-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.sql-tree-cols {
-  padding: 4px 0 4px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-.sql-col-item {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11.5px;
-  padding: 2px 6px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-.sql-col-item:hover {
-  background: rgba(22, 93, 255, 0.08);
+.dt-title {
+  font-size: 12.5px;
+  font-weight: 700;
   color: #165dff;
 }
-.sql-col-type {
-  font-size: 10.5px;
+.dt-body {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 10px;
+  overflow: auto;
+}
+.debug-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dmp-text);
+  margin-bottom: 10px;
+}
+.debug-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
   color: var(--dmp-text-secondary);
 }
 </style>

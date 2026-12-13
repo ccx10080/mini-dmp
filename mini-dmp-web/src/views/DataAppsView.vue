@@ -1,16 +1,15 @@
 <template>
   <div>
-    <a-tabs v-model:active-key="activeTab" type="rounded" size="medium">
-      <!-- Tab 1: 分析看板与已保存的数据应用 -->
-      <a-tab-pane key="dashboard" title="分析应用看板">
-        <div class="dmp-card apps-toolbar">
-          <div style="font-size: 13px; color: var(--dmp-text-secondary)">
-            已沉淀 <b>{{ apps.length }}</b> 个数据应用卡片，支持实时刷新、下钻多维分析与一键发布为 REST 数据服务
-          </div>
+    <!-- 模式 1：数据看板 -->
+    <template v-if="currentMode === 'dashboard'">
+      <div class="dmp-card apps-toolbar">
+        <div style="font-size: 13px; color: var(--dmp-text-secondary)">
+          已沉淀 <b>{{ apps.length }}</b> 个分析看板卡片，支持实时刷新、下钻多维分析与一键跳转数据服务发布 REST API
+        </div>
           <a-space>
             <a-button size="small" :loading="refreshingAll" @click="refreshAllApps">刷新全部数据</a-button>
             <a-button type="primary" size="small" @click="emit('navigate', 'adhoc')">
-              + 去即席查询新建分析
+              + 去自助分析新建分析
             </a-button>
           </a-space>
         </div>
@@ -24,8 +23,10 @@
                   <div class="app-card-desc">{{ app.description }}</div>
                 </div>
                 <a-space size="mini">
+                  <a-tag v-if="app.publishMode === 'PUBLISHED'" size="small" color="green" bordered>已发布报表</a-tag>
+                  <a-tag v-else size="small" bordered>草稿</a-tag>
                   <a-tag size="small" color="arcoblue" bordered>{{ chartTypeLabel(app.chartType) }}</a-tag>
-                  <a-tag v-if="cardState[app.id]?.meta" size="small" color="green" bordered>
+                  <a-tag v-if="cardState[app.id]?.meta" size="small" color="cyan" bordered>
                     {{ cardState[app.id].meta.durationMs }}ms
                   </a-tag>
                 </a-space>
@@ -100,19 +101,20 @@
                   </a-tag>
                 </a-space>
                 <a-space size="mini">
+                  <a-button v-if="app.publishMode === 'PUBLISHED' && app.shortCode" size="mini" type="text" @click="copyPublishedReportUrl(app)">复制报表链接</a-button>
                   <a-button size="mini" type="text" @click="openApiForApp(app)">API 调用</a-button>
-                  <a-button size="mini" type="text" @click="emit('open-adhoc', app)">下钻分析</a-button>
+                  <a-button size="mini" type="text" @click="emit('open-adhoc', app)">{{ app.publishMode === 'PUBLISHED' ? '打开报表' : '下钻分析' }}</a-button>
                   <a-button v-if="!app.builtin" size="mini" type="text" status="danger" @click="removeApp(app.id)">删除</a-button>
                 </a-space>
               </div>
             </div>
           </a-col>
         </a-row>
-      </a-tab-pane>
+    </template>
 
-      <!-- Tab 2: 数据服务 API 网关 -->
-      <a-tab-pane key="api" title="数据服务 API">
-        <div class="dmp-card">
+    <!-- 模式 2：数据服务 API 网关 -->
+    <template v-else>
+      <div class="dmp-card">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px">
             <a-space>
               <span style="font-size: 12.5px; color: var(--dmp-text-secondary)">选择已发布应用生成 API：</span>
@@ -147,34 +149,40 @@
               {{ JSON.stringify(apiTestResult, null, 2) }}
             </div>
           </div>
-        </div>
-      </a-tab-pane>
-    </a-tabs>
+      </div>
+    </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { Message } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
 import {
   buildMetricQueryPayload,
-  deleteDataApp,
+  deleteDataAppRemote,
   loadDataApps,
+  loadDataAppsRemote,
   type SavedDataApp,
 } from '../utils/dataAppsStore';
+
+const props = defineProps<{
+  mode?: 'dashboard' | 'api';
+  initialApiAppId?: string;
+}>();
 
 const emit = defineEmits<{
   (e: 'navigate', menu: string): void;
   (e: 'open-adhoc', app: SavedDataApp): void;
+  (e: 'open-api', appId: string): void;
 }>();
 
-const activeTab = ref('dashboard');
+const currentMode = computed(() => props.mode || 'dashboard');
 const apps = ref<SavedDataApp[]>(loadDataApps());
 const refreshingAll = ref(false);
 const cardState = reactive<Record<string, { loading: boolean; rows: any[]; meta: any; error?: string }>>({});
 
-const selectedApiAppId = ref(apps.value[0]?.id || '');
+const selectedApiAppId = ref(props.initialApiAppId || apps.value[0]?.id || '');
 const apiSnippetLang = ref<'curl' | 'json' | 'python'>('curl');
 const apiTesting = ref(false);
 const apiTestResult = ref<any>(null);
@@ -200,8 +208,8 @@ async function runCard(app: SavedDataApp) {
 }
 
 async function refreshAllApps() {
-  apps.value = loadDataApps();
   refreshingAll.value = true;
+  apps.value = await loadDataAppsRemote(dmpApi);
   await Promise.all(apps.value.map((a) => runCard(a)));
   refreshingAll.value = false;
 }
@@ -260,16 +268,33 @@ function getMiniLinePath(app: SavedDataApp) {
   return pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
 }
 
-function removeApp(id: string) {
-  apps.value = deleteDataApp(id);
+async function copyPublishedReportUrl(app: SavedDataApp) {
+  if (!app.shortCode) return;
+  const url = `${window.location.origin}${window.location.pathname}#/adhoc?r=${app.shortCode}`;
+  await navigator.clipboard.writeText(url);
+  Message.success(`已复制只读查询报表链接（#${app.shortCode}）`);
+}
+
+async function removeApp(id: string) {
+  apps.value = await deleteDataAppRemote(dmpApi, id);
   Message.success('已删除该数据应用');
 }
 
 function openApiForApp(app: SavedDataApp) {
   selectedApiAppId.value = app.id;
-  activeTab.value = 'api';
   apiTestResult.value = null;
+  emit('open-api', app.id);
 }
+
+watch(
+  () => props.initialApiAppId,
+  (id) => {
+    if (id) {
+      selectedApiAppId.value = id;
+      apiTestResult.value = null;
+    }
+  }
+);
 
 const selectedApiApp = computed(() => apps.value.find((a) => a.id === selectedApiAppId.value) || apps.value[0]);
 

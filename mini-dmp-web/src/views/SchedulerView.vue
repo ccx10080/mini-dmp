@@ -1,145 +1,112 @@
 <template>
   <a-tabs v-model:active-key="activeTab" type="rounded" @change="onTabChange">
     <a-tab-pane key="jobs" title="定时任务 & 执行日志">
-      <a-space direction="vertical" fill size="large">
-        <!-- 定时任务列表 -->
-        <div class="dmp-card">
-          <div class="dmp-page-header" style="margin-bottom: 10px">
-            <div class="dmp-section-title" style="margin: 0">
-              <icon-schedule style="color: var(--dmp-accent)" />
-              已上线定时调度（运行态总控）
-            </div>
-            <a-space>
-              <a-button size="small" @click="loadAll">刷新</a-button>
-              <a-button type="primary" size="small" @click="emit('navigate', 'workbench')">去数据开发编排</a-button>
-            </a-space>
-          </div>
-          <div style="font-size: 12px; color: var(--dmp-text-secondary); margin-bottom: 12px">
-            定时任务由「数据开发」与「数据同步」配置 Cron 并发布后自动同步至此，本页专注运行态触发、补数、告警与集群监控。
-          </div>
-
-          <a-table :data="jobs" :loading="loading" :pagination="false" size="small" :bordered="{ wrapper: true, cell: false }">
-            <template #columns>
-              <a-table-column title="任务名称" data-index="jobName" />
-              <a-table-column title="类型" data-index="jobType" :width="130">
-                <template #cell="{ record }">
-                  <a-tag :color="typeColor(record.jobType)" bordered>{{ record.jobType }}</a-tag>
-                </template>
-              </a-table-column>
-              <a-table-column title="Cron 表达式" data-index="cronExpression" :width="140" />
-              <a-table-column title="状态" data-index="status" :width="100">
-                <template #cell="{ record }">
-                  <a-tag :color="record.status === 'PAUSED' ? 'orange' : 'green'" bordered>
-                    {{ record.status === 'PAUSED' ? '已暂停' : '运行中' }}
-                  </a-tag>
-                </template>
-              </a-table-column>
-              <a-table-column title="目标对象" data-index="targetRef" />
-              <a-table-column title="下次执行时间" data-index="nextFireTime" :width="180">
-                <template #cell="{ record }">{{ formatTime(record.nextFireTime) }}</template>
-              </a-table-column>
-              <a-table-column title="操作" :width="240">
-                <template #cell="{ record }">
-                  <a-space>
-                    <a-button size="mini" type="primary" @click="triggerNow(record.jobName)">立即执行</a-button>
-                    <a-button v-if="record.status !== 'PAUSED'" size="mini" @click="pause(record.jobName)">暂停</a-button>
-                    <a-button v-else size="mini" status="success" @click="resume(record.jobName)">恢复</a-button>
-                    <a-popconfirm content="确认删除该调度任务？" @ok="remove(record.jobName)">
-                      <a-button size="mini" status="danger">删除</a-button>
-                    </a-popconfirm>
-                  </a-space>
-                </template>
-              </a-table-column>
-            </template>
-          </a-table>
+      <div class="dmp-card">
+        <div class="dmp-page-header" style="margin-bottom: 12px; flex-wrap: wrap; gap: 10px">
+          <a-space wrap size="small">
+            <a-radio-group v-model="jobsSubTab" type="button" size="small">
+              <a-radio value="list">已上线定时任务 ({{ jobs.length }})</a-radio>
+              <a-radio value="logs">调度执行日志 ({{ logs.length }})</a-radio>
+            </a-radio-group>
+            <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+              由「数据开发 / 数据同步」发布后自动同步至此
+            </span>
+          </a-space>
+          <a-space size="small">
+            <a-button size="small" @click="loadAll">刷新</a-button>
+            <a-button type="primary" size="small" @click="emit('navigate', 'workbench')">去数据开发编排</a-button>
+          </a-space>
         </div>
 
-        <!-- 执行历史日志 -->
-        <div class="dmp-card">
-          <div class="dmp-section-title">
-            <icon-history style="color: var(--dmp-accent-2)" />
-            调度执行日志
-          </div>
-          <a-table :data="logs" :pagination="{ pageSize: 10 }" size="small" :bordered="{ wrapper: true, cell: false }">
-            <template #columns>
-              <a-table-column title="任务名" data-index="job_name" />
-              <a-table-column title="类型" data-index="job_type" :width="125" />
-              <a-table-column title="触发方式" data-index="trigger_type" :width="95" />
-              <a-table-column title="状态" data-index="status" :width="95">
-                <template #cell="{ record }">
-                  <a-tag :color="record.status === 'SUCCESS' ? 'green' : 'red'" bordered>{{ record.status }}</a-tag>
-                </template>
-              </a-table-column>
-              <a-table-column title="耗时(ms)" data-index="duration_ms" :width="95" />
-              <a-table-column title="执行结果" data-index="message" />
-              <a-table-column title="完成时间" data-index="finished_at" :width="180" />
-            </template>
-          </a-table>
-        </div>
-      </a-space>
+        <a-table
+          v-if="jobsSubTab === 'list'"
+          :data="jobs"
+          :loading="loading"
+          :pagination="{ pageSize: 12 }"
+          size="small"
+          :bordered="{ wrapper: true, cell: false }"
+        >
+          <template #columns>
+            <a-table-column title="任务名称" data-index="jobName" />
+            <a-table-column title="类型" data-index="jobType" :width="130">
+              <template #cell="{ record }">
+                <a-tag :color="typeColor(record.jobType)" bordered>{{ record.jobType }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="Cron 表达式" data-index="cronExpression" :width="140" />
+            <a-table-column title="状态" data-index="status" :width="100">
+              <template #cell="{ record }">
+                <a-tag :color="record.status === 'PAUSED' ? 'orange' : 'green'" bordered>
+                  {{ record.status === 'PAUSED' ? '已暂停' : '运行中' }}
+                </a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="目标对象" data-index="targetRef" />
+            <a-table-column title="下次执行时间" data-index="nextFireTime" :width="180">
+              <template #cell="{ record }">{{ formatTime(record.nextFireTime) }}</template>
+            </a-table-column>
+            <a-table-column title="操作" :width="240">
+              <template #cell="{ record }">
+                <a-space>
+                  <a-button size="mini" type="primary" @click="triggerNow(record.jobName)">立即执行</a-button>
+                  <a-button v-if="record.status !== 'PAUSED'" size="mini" @click="pause(record.jobName)">暂停</a-button>
+                  <a-button v-else size="mini" status="success" @click="resume(record.jobName)">恢复</a-button>
+                  <a-popconfirm content="确认删除该调度任务？" @ok="remove(record.jobName)">
+                    <a-button size="mini" status="danger">删除</a-button>
+                  </a-popconfirm>
+                </a-space>
+              </template>
+            </a-table-column>
+          </template>
+        </a-table>
+
+        <a-table
+          v-else
+          :data="logs"
+          :pagination="{ pageSize: 12 }"
+          size="small"
+          :bordered="{ wrapper: true, cell: false }"
+        >
+          <template #columns>
+            <a-table-column title="任务名" data-index="job_name" />
+            <a-table-column title="类型" data-index="job_type" :width="125" />
+            <a-table-column title="触发方式" data-index="trigger_type" :width="95" />
+            <a-table-column title="状态" data-index="status" :width="95">
+              <template #cell="{ record }">
+                <a-tag :color="record.status === 'SUCCESS' ? 'green' : 'red'" bordered>{{ record.status }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="耗时(ms)" data-index="duration_ms" :width="95" />
+            <a-table-column title="执行结果" data-index="message" />
+            <a-table-column title="完成时间" data-index="finished_at" :width="180" />
+          </template>
+        </a-table>
+      </div>
     </a-tab-pane>
 
     <a-tab-pane key="cluster" title="集群节点监控 & 负载保护">
-      <a-space direction="vertical" fill size="large">
-        <!-- 集群概览 KPI -->
-        <a-row :gutter="16">
-          <a-col :span="6">
-            <div class="dmp-kpi-card">
-              <div>
-                <div class="dmp-kpi-label">健康节点 / 总节点</div>
-                <div class="dmp-kpi-value">{{ cluster.healthyNodes }} / {{ cluster.totalNodes }}</div>
-              </div>
-              <div class="dmp-kpi-icon" style="background: rgba(0, 180, 42, 0.1); color: #00b42a"><icon-desktop /></div>
-            </div>
-          </a-col>
-          <a-col :span="6">
-            <div class="dmp-kpi-card">
-              <div>
-                <div class="dmp-kpi-label">已用槽位 / 总并发槽位</div>
-                <div class="dmp-kpi-value">{{ cluster.usedSlots }} / {{ cluster.totalSlots }}</div>
-              </div>
-              <div class="dmp-kpi-icon" style="background: rgba(22, 93, 255, 0.1); color: #165dff"><icon-apps /></div>
-            </div>
-          </a-col>
-          <a-col :span="6">
-            <div class="dmp-kpi-card">
-              <div>
-                <div class="dmp-kpi-label">集群实时采集吞吐</div>
-                <div class="dmp-kpi-value" style="font-size: 18px">
-                  {{ cluster.totalRowsPerSec }} 行/s · {{ cluster.totalMbPerSec }} MB/s
-                </div>
-              </div>
-              <div class="dmp-kpi-icon" style="background: rgba(15, 198, 194, 0.12); color: #0fc6c2"><icon-dashboard /></div>
-            </div>
-          </a-col>
-          <a-col :span="6">
-            <div class="dmp-kpi-card">
-              <div>
-                <div class="dmp-kpi-label">过载熔断阈值（CPU / Heap）</div>
-                <div class="dmp-kpi-value" style="font-size: 18px">
-                  {{ cluster.thresholds?.cpuThresholdPct ?? 85 }}% / {{ cluster.thresholds?.heapThresholdPct ?? 80 }}%
-                </div>
-              </div>
-              <div class="dmp-kpi-icon" style="background: rgba(255, 125, 0, 0.12); color: #ff7d00"><icon-safe /></div>
-            </div>
-          </a-col>
-        </a-row>
-
-        <!-- 节点列表 -->
-        <div class="dmp-card">
-          <div class="dmp-page-header" style="margin-bottom: 14px">
-            <div class="dmp-section-title" style="margin: 0">
-              集群 Worker 节点实时水位（{{ cluster.clusterName || 'mini-dmp-cluster' }}）
-            </div>
-            <a-space>
-              <a-switch v-model="autoRefresh" size="small">
-                <template #checked>5s 自动刷新</template>
-                <template #unchecked>手动刷新</template>
-              </a-switch>
-              <a-button size="small" @click="openThresholdModal">保护阈值设置</a-button>
-              <a-button size="small" type="outline" @click="loadCluster">立即刷新</a-button>
+      <div class="dmp-card">
+        <div class="dmp-page-header" style="margin-bottom: 14px; flex-wrap: wrap; gap: 10px">
+          <a-space wrap size="small">
+            <span style="font-weight: 600; font-size: 13.5px">
+              {{ cluster.clusterName || 'mini-dmp-cluster' }}
+            </span>
+            <a-space size="mini">
+              <a-tag size="small" color="green" bordered>健康节点 {{ cluster.healthyNodes }}/{{ cluster.totalNodes }}</a-tag>
+              <a-tag size="small" color="arcoblue" bordered>并发槽位 {{ cluster.usedSlots }}/{{ cluster.totalSlots }}</a-tag>
+              <a-tag size="small" color="cyan" bordered>吞吐 {{ cluster.totalRowsPerSec }} 行/s · {{ cluster.totalMbPerSec }} MB/s</a-tag>
+              <a-tag size="small" color="orange" bordered>熔断 CPU {{ cluster.thresholds?.cpuThresholdPct ?? 85 }}% / Heap {{ cluster.thresholds?.heapThresholdPct ?? 80 }}%</a-tag>
             </a-space>
-          </div>
+          </a-space>
+          <a-space size="small">
+            <a-switch v-model="autoRefresh" size="small">
+              <template #checked>5s 自动刷新</template>
+              <template #unchecked>手动刷新</template>
+            </a-switch>
+            <a-button size="small" @click="openThresholdModal">保护阈值</a-button>
+            <a-button size="small" type="outline" @click="loadCluster">刷新</a-button>
+          </a-space>
+        </div>
 
           <a-table :data="cluster.nodes || []" :loading="clusterLoading" :pagination="false" size="small" :bordered="{ wrapper: true, cell: false }">
             <template #columns>
@@ -234,18 +201,28 @@
                 </template>
               </a-table-column>
             </template>
-          </a-table>
-        </div>
-      </a-space>
+        </a-table>
+      </div>
     </a-tab-pane>
 
     <a-tab-pane key="ops" title="补数中心 & 告警通道">
-      <a-space direction="vertical" fill size="large">
-        <!-- 工作流按日期区间补数（Backfill） -->
-        <div class="dmp-card">
-          <div class="dmp-section-title">
-            <icon-history style="color: var(--dmp-accent)" />
-            工作流日期区间补数（Backfill · 自动注入 ${biz_date}）
+      <div class="dmp-card">
+        <div class="dmp-page-header" style="margin-bottom: 14px; flex-wrap: wrap; gap: 10px">
+          <a-radio-group v-model="opsSubTab" type="button" size="small">
+            <a-radio value="backfill">工作流日期补数</a-radio>
+            <a-radio value="channels">告警通道配置 ({{ alertChannels.length }})</a-radio>
+            <a-radio value="logs">告警发送记录 ({{ alertLogs.length }})</a-radio>
+          </a-radio-group>
+          <a-space size="small">
+            <a-button size="small" @click="loadOps">刷新</a-button>
+            <a-button v-if="opsSubTab === 'channels'" size="small" type="primary" @click="openAlertModal()">+ 新增告警通道</a-button>
+          </a-space>
+        </div>
+
+        <!-- 子视图 1：工作流按日期区间补数（Backfill） -->
+        <template v-if="opsSubTab === 'backfill'">
+          <div style="font-size: 12px; color: var(--dmp-text-secondary); margin-bottom: 12px">
+            按业务日期区间逐日触发工作流，自动注入 <code>${biz_date}</code> 变量进行历史重算。
           </div>
           <a-form :model="backfillForm" layout="inline" size="small" style="margin-bottom: 12px">
             <a-form-item label="目标工作流">
@@ -289,81 +266,66 @@
               <a-table-column title="耗时(ms)" data-index="durationMs" />
             </template>
           </a-table>
-        </div>
+        </template>
 
-        <!-- 飞书 / 钉钉 / Webhook 告警通道管理 -->
-        <div class="dmp-card">
-          <div class="dmp-page-header" style="margin-bottom: 12px">
-            <div class="dmp-section-title" style="margin: 0">
-              <icon-notification style="color: #ff7d00" />
-              失败告警通道（飞书 / 钉钉 / Webhook）
-            </div>
-            <a-space>
-              <a-button size="small" @click="loadOps">刷新</a-button>
-              <a-button size="small" type="primary" @click="openAlertModal()">+ 新增告警通道</a-button>
-            </a-space>
-          </div>
-          <a-table :data="alertChannels" :pagination="false" size="small" :bordered="{ wrapper: true, cell: false }">
-            <template #columns>
-              <a-table-column title="通道名称" :width="210">
-                <template #cell="{ record }">
-                  <strong>{{ record.channel_name }}</strong>
-                  <div style="font-size: 11px; color: var(--dmp-text-muted)">{{ record.channel_code }}</div>
-                </template>
-              </a-table-column>
-              <a-table-column title="类型" :width="110">
-                <template #cell="{ record }">
-                  <a-tag color="arcoblue" bordered size="small">{{ record.channel_type }}</a-tag>
-                </template>
-              </a-table-column>
-              <a-table-column title="Webhook URL" data-index="webhook_url" :ellipsis="true" :tooltip="true" />
-              <a-table-column title="状态" :width="85">
-                <template #cell="{ record }">
-                  <a-tag :color="record.enabled ? 'green' : 'gray'" size="small">{{ record.enabled ? '启用' : '停用' }}</a-tag>
-                </template>
-              </a-table-column>
-              <a-table-column title="操作" :width="210">
-                <template #cell="{ record }">
-                  <a-space size="mini">
-                    <a-button size="mini" type="outline" @click="testChannel(record.channel_code)">测试推送</a-button>
-                    <a-button size="mini" @click="openAlertModal(record)">编辑</a-button>
-                    <a-popconfirm content="确认删除该告警通道？" @ok="deleteChannel(record.channel_code)">
-                      <a-button size="mini" status="danger">删除</a-button>
-                    </a-popconfirm>
-                  </a-space>
-                </template>
-              </a-table-column>
-            </template>
-          </a-table>
-        </div>
+        <!-- 子视图 2：飞书 / 钉钉 / Webhook 告警通道管理 -->
+        <a-table v-else-if="opsSubTab === 'channels'" :data="alertChannels" :pagination="false" size="small" :bordered="{ wrapper: true, cell: false }">
+          <template #columns>
+            <a-table-column title="通道名称" :width="210">
+              <template #cell="{ record }">
+                <strong>{{ record.channel_name }}</strong>
+                <div style="font-size: 11px; color: var(--dmp-text-muted)">{{ record.channel_code }}</div>
+              </template>
+            </a-table-column>
+            <a-table-column title="类型" :width="110">
+              <template #cell="{ record }">
+                <a-tag color="arcoblue" bordered size="small">{{ record.channel_type }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="Webhook URL" data-index="webhook_url" :ellipsis="true" :tooltip="true" />
+            <a-table-column title="状态" :width="85">
+              <template #cell="{ record }">
+                <a-tag :color="record.enabled ? 'green' : 'gray'" size="small">{{ record.enabled ? '启用' : '停用' }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="操作" :width="210">
+              <template #cell="{ record }">
+                <a-space size="mini">
+                  <a-button size="mini" type="outline" @click="testChannel(record.channel_code)">测试推送</a-button>
+                  <a-button size="mini" @click="openAlertModal(record)">编辑</a-button>
+                  <a-popconfirm content="确认删除该告警通道？" @ok="deleteChannel(record.channel_code)">
+                    <a-button size="mini" status="danger">删除</a-button>
+                  </a-popconfirm>
+                </a-space>
+              </template>
+            </a-table-column>
+          </template>
+        </a-table>
 
-        <!-- 告警发送历史 -->
-        <div class="dmp-card">
-          <div class="dmp-section-title">告警发送记录（最近 50 条）</div>
-          <a-table :data="alertLogs" :pagination="{ pageSize: 8 }" size="small" :bordered="{ wrapper: true, cell: false }">
-            <template #columns>
-              <a-table-column title="来源" :width="150">
-                <template #cell="{ record }">{{ record.source_type }} · {{ record.source_code }}</template>
-              </a-table-column>
-              <a-table-column title="通道" :width="110">
-                <template #cell="{ record }">
-                  <a-tag size="small" bordered>{{ record.channel_type }}</a-tag>
-                </template>
-              </a-table-column>
-              <a-table-column title="标题" data-index="title" :ellipsis="true" :tooltip="true" />
-              <a-table-column title="状态" :width="95">
-                <template #cell="{ record }">
-                  <a-tag :color="record.status === 'SENT' ? 'green' : record.status === 'DRY_RUN' ? 'arcoblue' : 'red'" size="small">
-                    {{ record.status }}
-                  </a-tag>
-                </template>
-              </a-table-column>
-              <a-table-column title="回执" data-index="response_msg" :ellipsis="true" :tooltip="true" />
-              <a-table-column title="发送时间" data-index="sent_at" :width="170" />
-            </template>
-          </a-table>
-        </div>
-      </a-space>
+        <!-- 子视图 3：告警发送历史 -->
+        <a-table v-else :data="alertLogs" :pagination="{ pageSize: 12 }" size="small" :bordered="{ wrapper: true, cell: false }">
+          <template #columns>
+            <a-table-column title="来源" :width="150">
+              <template #cell="{ record }">{{ record.source_type }} · {{ record.source_code }}</template>
+            </a-table-column>
+            <a-table-column title="通道" :width="110">
+              <template #cell="{ record }">
+                <a-tag size="small" bordered>{{ record.channel_type }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="标题" data-index="title" :ellipsis="true" :tooltip="true" />
+            <a-table-column title="状态" :width="95">
+              <template #cell="{ record }">
+                <a-tag :color="record.status === 'SENT' ? 'green' : record.status === 'DRY_RUN' ? 'arcoblue' : 'red'" size="small">
+                  {{ record.status }}
+                </a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="回执" data-index="response_msg" :ellipsis="true" :tooltip="true" />
+            <a-table-column title="发送时间" data-index="sent_at" :width="170" />
+          </template>
+        </a-table>
+      </div>
     </a-tab-pane>
   </a-tabs>
 
@@ -441,10 +403,13 @@
 import { onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { Message } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
+import { usePersistedRef } from '../composables/usePersistedRef';
 
 const props = defineProps<{ defaultTab?: 'jobs' | 'cluster' | 'ops' }>();
 const emit = defineEmits<{ (e: 'navigate', menu: string): void }>();
 const activeTab = ref(props.defaultTab || 'jobs');
+const jobsSubTab = usePersistedRef<'list' | 'logs'>('dmp-sched-jobs-sub', 'list', ['list', 'logs']);
+const opsSubTab = usePersistedRef<'backfill' | 'channels' | 'logs'>('dmp-sched-ops-sub', 'backfill', ['backfill', 'channels', 'logs']);
 const jobs = ref<any[]>([]);
 const logs = ref<any[]>([]);
 const loading = ref(false);

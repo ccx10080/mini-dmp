@@ -10,52 +10,38 @@
     <KafkaStreamsPanel v-else-if="integrationTab === 'kafka'" :datasources="datasources" />
 
     <template v-else>
-    <!-- KPI 概览 -->
-    <a-row :gutter="16">
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">集成任务总数</div>
-            <div class="dmp-kpi-value">{{ tasks.length }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(22, 93, 255, 0.1); color: #165dff"><icon-swap /></div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">入仓采集</div>
-            <div class="dmp-kpi-value">{{ countByDir('INGEST') }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(15, 198, 194, 0.12); color: #0fc6c2"><icon-import /></div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">数据共享</div>
-            <div class="dmp-kpi-value">{{ countByDir('SHARE') }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(114, 46, 209, 0.1); color: #722ed1"><icon-export /></div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">执行记录数</div>
-            <div class="dmp-kpi-value">{{ logs.length }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(0, 180, 42, 0.1); color: #00b42a"><icon-check-circle /></div>
-        </div>
-      </a-col>
-    </a-row>
-
-    <!-- 任务列表 -->
     <div class="dmp-card">
-      <div class="dmp-page-header" style="margin-bottom: 14px; flex-wrap: wrap; gap: 8px">
-        <a-space wrap>
-          <a-radio-group v-model="dirFilter" type="button" size="small" @change="loadTasks">
-            <a-radio value="ALL">全部任务</a-radio>
+      <!-- 顶部子视图切换 + 紧凑统计与主操作 -->
+      <div class="dmp-page-header" style="margin-bottom: 12px; flex-wrap: wrap; gap: 10px">
+        <a-space wrap size="small">
+          <a-radio-group v-model="batchSubTab" type="button" size="small">
+            <a-radio value="tasks">同步任务列表 ({{ tasks.length }})</a-radio>
+            <a-radio value="logs">最近执行日志 ({{ logs.length }})</a-radio>
+          </a-radio-group>
+          <a-space size="mini">
+            <a-tag size="small" color="cyan" bordered>入仓 {{ countByDir('INGEST') }}</a-tag>
+            <a-tag size="small" color="purple" bordered>共享 {{ countByDir('SHARE') }}</a-tag>
+          </a-space>
+        </a-space>
+        <a-space wrap size="small">
+          <template v-if="batchSubTab === 'tasks' && selectedTaskCodes.length > 0">
+            <a-button size="small" type="outline" status="success" :loading="batchRunning" @click="runSelectedTasks">
+              批量运行 ({{ selectedTaskCodes.length }})
+            </a-button>
+            <a-popconfirm :content="`确认批量删除已选 ${selectedTaskCodes.length} 个任务？`" @ok="deleteSelectedTasks">
+              <a-button size="small" status="danger">批量删除</a-button>
+            </a-popconfirm>
+          </template>
+          <a-button size="small" @click="loadAll">刷新</a-button>
+          <a-button size="small" type="outline" @click="batchWizardVisible = true">整库批量同步</a-button>
+          <a-button type="primary" size="small" @click="openWizard(null)">+ 新建集成任务</a-button>
+        </a-space>
+      </div>
+
+      <template v-if="batchSubTab === 'tasks'">
+        <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <a-radio-group v-model="dirFilter" type="button" size="mini" @change="loadTasks">
+            <a-radio value="ALL">全部方向</a-radio>
             <a-radio value="INGEST">入仓采集</a-radio>
             <a-radio value="SHARE">数据共享</a-radio>
             <a-radio value="TRANSFER">跨库直传</a-radio>
@@ -77,93 +63,77 @@
           >
             整组运行
           </a-button>
-        </a-space>
-        <a-space wrap>
-          <template v-if="selectedTaskCodes.length > 0">
-            <a-button size="small" type="outline" status="success" :loading="batchRunning" @click="runSelectedTasks">
-              批量运行 ({{ selectedTaskCodes.length }})
-            </a-button>
-            <a-popconfirm :content="`确认批量删除已选 ${selectedTaskCodes.length} 个任务？`" @ok="deleteSelectedTasks">
-              <a-button size="small" status="danger">批量删除</a-button>
-            </a-popconfirm>
+        </div>
+
+        <a-table
+          v-model:selected-keys="selectedTaskCodes"
+          row-key="task_code"
+          :row-selection="{ type: 'checkbox', showCheckedAll: true }"
+          :data="tasks"
+          :loading="loading"
+          :pagination="{ pageSize: 12 }"
+          size="small"
+          :bordered="{ wrapper: true, cell: false }"
+        >
+          <template #columns>
+            <a-table-column title="任务名称" :width="210">
+              <template #cell="{ record }">
+                <div style="font-weight: 600">{{ record.task_name }}</div>
+                <div style="display: flex; align-items: center; gap: 6px; margin-top: 2px; flex-wrap: wrap">
+                  <span style="font-size: 11px; color: var(--dmp-text-muted)">{{ record.task_code }}</span>
+                  <a-tag
+                    v-if="record.batch_group"
+                    size="small"
+                    color="arcoblue"
+                    style="cursor: pointer; font-size: 10px"
+                    @click="filterByBatchGroup(record.batch_group)"
+                  >
+                    {{ record.batch_group }}
+                  </a-tag>
+                </div>
+              </template>
+            </a-table-column>
+            <a-table-column title="方向" :width="95">
+              <template #cell="{ record }">
+                <a-tag :color="dirColor(record.direction)" bordered>{{ dirLabel(record.direction) }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="数据流向（源 → 目标）">
+              <template #cell="{ record }">
+                <span style="font-family: monospace; font-size: 12px">
+                  {{ record.source_ds_code }}.{{ record.source_table }}
+                  <strong style="color: var(--dmp-accent); margin: 0 4px">→</strong>
+                  {{ record.target_ds_code }}.{{ record.target_table }}
+                </span>
+              </template>
+            </a-table-column>
+            <a-table-column title="模式 / 引擎" :width="135">
+              <template #cell="{ record }">
+                <a-tag color="orange" bordered>{{ record.sync_mode }} / {{ record.engine_mode }}</a-tag>
+              </template>
+            </a-table-column>
+            <a-table-column title="当前水位线" data-index="last_watermark" :width="130">
+              <template #cell="{ record }">{{ record.last_watermark || '未推进' }}</template>
+            </a-table-column>
+            <a-table-column title="调度" data-index="cron_expression" :width="120">
+              <template #cell="{ record }">{{ record.cron_expression || '手动' }}</template>
+            </a-table-column>
+            <a-table-column title="操作" :width="210">
+              <template #cell="{ record }">
+                <a-space>
+                  <a-button size="mini" type="primary" :loading="runningCode === record.task_code" @click="runTask(record.task_code)">运行</a-button>
+                  <a-button size="mini" @click="openWizard(record)">配置</a-button>
+                  <a-popconfirm content="确认删除该集成任务？" @ok="removeTask(record.task_code)">
+                    <a-button size="mini" status="danger">删除</a-button>
+                  </a-popconfirm>
+                </a-space>
+              </template>
+            </a-table-column>
           </template>
-          <a-button size="small" @click="loadAll">刷新</a-button>
-          <a-button size="small" type="outline" @click="batchWizardVisible = true">整库批量同步</a-button>
-          <a-button type="primary" size="small" @click="openWizard(null)">+ 新建集成任务</a-button>
-        </a-space>
-      </div>
+        </a-table>
+      </template>
 
-      <a-table
-        v-model:selected-keys="selectedTaskCodes"
-        row-key="task_code"
-        :row-selection="{ type: 'checkbox', showCheckedAll: true }"
-        :data="tasks"
-        :loading="loading"
-        :pagination="false"
-        size="small"
-        :bordered="{ wrapper: true, cell: false }"
-      >
-        <template #columns>
-          <a-table-column title="任务名称" :width="210">
-            <template #cell="{ record }">
-              <div style="font-weight: 600">{{ record.task_name }}</div>
-              <div style="display: flex; align-items: center; gap: 6px; margin-top: 2px; flex-wrap: wrap">
-                <span style="font-size: 11px; color: var(--dmp-text-muted)">{{ record.task_code }}</span>
-                <a-tag
-                  v-if="record.batch_group"
-                  size="small"
-                  color="arcoblue"
-                  style="cursor: pointer; font-size: 10px"
-                  @click="filterByBatchGroup(record.batch_group)"
-                >
-                  {{ record.batch_group }}
-                </a-tag>
-              </div>
-            </template>
-          </a-table-column>
-          <a-table-column title="方向" :width="95">
-            <template #cell="{ record }">
-              <a-tag :color="dirColor(record.direction)" bordered>{{ dirLabel(record.direction) }}</a-tag>
-            </template>
-          </a-table-column>
-          <a-table-column title="数据流向（源 → 目标）">
-            <template #cell="{ record }">
-              <span style="font-family: monospace; font-size: 12px">
-                {{ record.source_ds_code }}.{{ record.source_table }}
-                <strong style="color: var(--dmp-accent); margin: 0 4px">→</strong>
-                {{ record.target_ds_code }}.{{ record.target_table }}
-              </span>
-            </template>
-          </a-table-column>
-          <a-table-column title="模式 / 引擎" :width="135">
-            <template #cell="{ record }">
-              <a-tag color="orange" bordered>{{ record.sync_mode }} / {{ record.engine_mode }}</a-tag>
-            </template>
-          </a-table-column>
-          <a-table-column title="当前水位线" data-index="last_watermark" :width="130">
-            <template #cell="{ record }">{{ record.last_watermark || '未推进' }}</template>
-          </a-table-column>
-          <a-table-column title="调度" data-index="cron_expression" :width="120">
-            <template #cell="{ record }">{{ record.cron_expression || '手动' }}</template>
-          </a-table-column>
-          <a-table-column title="操作" :width="210">
-            <template #cell="{ record }">
-              <a-space>
-                <a-button size="mini" type="primary" :loading="runningCode === record.task_code" @click="runTask(record.task_code)">运行</a-button>
-                <a-button size="mini" @click="openWizard(record)">配置</a-button>
-                <a-popconfirm content="确认删除该集成任务？" @ok="removeTask(record.task_code)">
-                  <a-button size="mini" status="danger">删除</a-button>
-                </a-popconfirm>
-              </a-space>
-            </template>
-          </a-table-column>
-        </template>
-      </a-table>
-    </div>
-
-    <!-- 执行日志 -->
-    <div class="dmp-card">
-      <div class="dmp-section-title">最近执行日志</div>
+      <template v-else>
       <a-table :data="logs" :pagination="{ pageSize: 8 }" size="small" :bordered="{ wrapper: true, cell: false }">
         <template #columns>
           <a-table-column title="任务编码" data-index="task_code" />
@@ -228,6 +198,7 @@
           </a-table-column>
         </template>
       </a-table>
+      </template>
     </div>
 
     <!-- 分片级断点进度抽屉 -->
@@ -681,11 +652,13 @@
 import { onMounted, reactive, ref } from 'vue';
 import { Message } from '@arco-design/web-vue';
 import { dmpApi } from '../api/client';
+import { usePersistedRef } from '../composables/usePersistedRef';
 import CdcStreamsPanel from '../components/CdcStreamsPanel.vue';
 import KafkaStreamsPanel from '../components/KafkaStreamsPanel.vue';
 import BatchSyncWizardDrawer from '../components/BatchSyncWizardDrawer.vue';
 
 const integrationTab = ref<'batch' | 'cdc' | 'kafka'>('batch');
+const batchSubTab = usePersistedRef<'tasks' | 'logs'>('dmp-integ-batch-sub', 'tasks', ['tasks', 'logs']);
 const datasources = ref<any[]>([]);
 const sourceTables = ref<string[]>([]);
 const tasks = ref<any[]>([]);

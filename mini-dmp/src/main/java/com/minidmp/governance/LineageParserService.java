@@ -1,17 +1,10 @@
 package com.minidmp.governance;
 
+import com.minidmp.governance.lineage.ComplexSqlLineageParser;
+import com.minidmp.governance.lineage.LineageEdgeRecord;
+import com.minidmp.governance.lineage.LineageOrchestratorService;
 import jakarta.annotation.PostConstruct;
-import net.sf.jsqlparser.parser.CCJSqlParserUtil;
-import net.sf.jsqlparser.schema.Table;
-import net.sf.jsqlparser.statement.Statement;
-import net.sf.jsqlparser.statement.create.table.CreateTable;
-import net.sf.jsqlparser.statement.insert.Insert;
-import net.sf.jsqlparser.statement.select.FromItem;
-import net.sf.jsqlparser.statement.select.Join;
-import net.sf.jsqlparser.statement.select.PlainSelect;
-import net.sf.jsqlparser.statement.select.Select;
-import net.sf.jsqlparser.statement.select.SelectItem;
-import net.sf.jsqlparser.util.TablesNamesFinder;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -25,29 +18,40 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * 基于 JSQLParser 5.0 的表级与字段级 SQL 血缘解析、持久化及上下游影响分析服务。
+ * 已接入 ComplexSqlLineageParser（支持 CTE/子查询/UNION/窗口函数/CASE WHEN/SELECT *）
+ * 与 LineageOrchestratorService（可插拔 SPI 端到端 6 类资产血缘）。
  */
 @Service
 public class LineageParserService {
 
-    private static final Pattern QUALIFIED_COL = Pattern.compile("\\b([a-zA-Z_][a-zA-Z0-9_]*)\\.([a-zA-Z_][a-zA-Z0-9_]*)\\b");
-
     private final JdbcTemplate metaJdbc;
+    private final ComplexSqlLineageParser sqlParser;
+    private final LineageOrchestratorService orchestratorService;
 
     public LineageParserService(JdbcTemplate metaJdbc) {
+        this(metaJdbc, new ComplexSqlLineageParser(), new LineageOrchestratorService(metaJdbc, List.of()));
+    }
+
+    @Autowired
+    public LineageParserService(JdbcTemplate metaJdbc,
+                                ComplexSqlLineageParser sqlParser,
+                                LineageOrchestratorService orchestratorService) {
         this.metaJdbc = metaJdbc;
+        this.sqlParser = sqlParser;
+        this.orchestratorService = orchestratorService;
     }
 
     /**
-     * 首次启动时若尚无字段级血缘，自动注册内置示例交易数仓的表级与字段级血缘，开箱可体验字段级影响分析。
+     * 首次启动时确保扩展列就绪，若尚无字段级血缘则注册内置示例交易数仓的表级与字段级血缘。
      */
     @PostConstruct
     public void seedDefaultColumnLineageIfEmpty() {
         try {
+            orchestratorService.ensureTransformTypeColumn();
             Integer cnt = metaJdbc.queryForObject(
                     "SELECT COUNT(*) FROM dmp_lineage_edge WHERE lineage_level = 'COLUMN'", Integer.class);
             if (cnt != null && cnt == 0) {
@@ -69,13 +73,29 @@ public class LineageParserService {
     }
 
     public Set<String> extractUpstreamTables(String sql) {
-        try {
-            Statement stmt = CCJSqlParserUtil.parse(sql);
-            TablesNamesFinder<Void> finder = new TablesNamesFinder<>();
-            return new LinkedHashSet<>(finder.getTables(stmt));
-        } catch (Exception e) {
-            throw new IllegalArgumentException("SQL 血缘解析失败: " + e.getMessage(), e);
+        return sqlParser.extractUpstreamTables(sql);
+    }
+
+    /**
+     * 试解析 SQL（不落库），返回上游物理表、CTE 列表与字段级转换血缘预览。
+     */
+    public Map<String, Object> parseSqlDetailed(String sql, String targetTable) {
+        ComplexSqlLineageParser.ParseResult parsed = sqlParser.parse(sql, targetTable, this::resolveTableColumns);
+        List<Map<String, String>> cols = new ArrayList<>();
+        for (ComplexSqlLineageParser.ColumnLineage cl : parsed.columnLineages()) {
+            Map<String, String> item = new LinkedHashMap<>();
+            item.put("upstream", cl.upstreamColumn());
+            item.put("downstream", cl.downstreamColumn());
+            item.put("expression", cl.expression());
+            item.put("transformType", cl.transformType());
+            cols.add(item);
         }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("targetTable", parsed.targetTable());
+        res.put("upstreamTables", parsed.upstreamTables());
+        res.put("ctes", parsed.ctes());
+        res.put("columnLineages", cols);
+        return res;
     }
 
     /**
@@ -83,67 +103,70 @@ public class LineageParserService {
      */
     public Map<String, Object> parseAndPersist(String sql, String explicitTargetTable, String sourceJob) {
         try {
-            Statement stmt = CCJSqlParserUtil.parse(sql);
-            String targetTable = explicitTargetTable;
-            Select select = null;
-
-            if (stmt instanceof CreateTable ct) {
-                if (targetTable == null || targetTable.isBlank()) {
-                    targetTable = ct.getTable().getFullyQualifiedName();
-                }
-                select = ct.getSelect();
-            } else if (stmt instanceof Insert ins) {
-                if (targetTable == null || targetTable.isBlank()) {
-                    targetTable = ins.getTable().getFullyQualifiedName();
-                }
-                select = ins.getSelect();
-            } else if (stmt instanceof Select s) {
-                select = s;
-            }
-
-            Set<String> allTables = extractUpstreamTables(sql);
-            if (targetTable != null && !targetTable.isBlank()) {
-                allTables.remove(targetTable);
-            }
+            ComplexSqlLineageParser.ParseResult parsed = sqlParser.parse(sql, explicitTargetTable, this::resolveTableColumns);
+            String targetTable = parsed.targetTable();
+            Set<String> allTables = parsed.upstreamTables();
 
             List<Map<String, String>> tableEdges = new ArrayList<>();
             List<Map<String, String>> columnEdges = new ArrayList<>();
 
             if (targetTable != null && !targetTable.isBlank()) {
                 for (String upstream : allTables) {
-                    upsertEdge("TABLE", "TABLE", upstream, "TABLE", targetTable, sql, sourceJob);
+                    orchestratorService.upsertEdge(new LineageEdgeRecord(
+                            "TABLE", "TABLE", upstream, "TABLE", targetTable, sql, "SQL_ETL", sourceJob));
                     tableEdges.add(Map.of("upstream", upstream, "downstream", targetTable));
                 }
 
-                if (select instanceof PlainSelect ps) {
-                    Map<String, String> aliasToTable = buildAliasMap(ps);
-                    String defaultTable = allTables.size() == 1 ? allTables.iterator().next() : null;
-                    for (SelectItem<?> item : ps.getSelectItems()) {
-                        String exprStr = item.getExpression().toString();
-                        String targetCol = item.getAlias() != null
-                                ? item.getAlias().getName()
-                                : deriveColumnName(exprStr);
-                        if (targetCol == null || "*".equals(targetCol)) {
-                            continue;
-                        }
-                        String downstreamCol = targetTable + "." + targetCol;
-                        Set<String> sourceCols = extractSourceColumns(exprStr, aliasToTable, defaultTable);
-                        for (String srcCol : sourceCols) {
-                            upsertEdge("COLUMN", "COLUMN", srcCol, "COLUMN", downstreamCol, exprStr, sourceJob);
-                            columnEdges.add(Map.of("upstream", srcCol, "downstream", downstreamCol));
-                        }
-                    }
+                for (ComplexSqlLineageParser.ColumnLineage cl : parsed.columnLineages()) {
+                    orchestratorService.upsertEdge(new LineageEdgeRecord(
+                            "COLUMN", "COLUMN", cl.upstreamColumn(), "COLUMN", cl.downstreamColumn(),
+                            cl.expression(), cl.transformType(), sourceJob));
+                    Map<String, String> ce = new LinkedHashMap<>();
+                    ce.put("upstream", cl.upstreamColumn());
+                    ce.put("downstream", cl.downstreamColumn());
+                    ce.put("expression", cl.expression());
+                    ce.put("transformType", cl.transformType());
+                    columnEdges.add(ce);
                 }
             }
 
             Map<String, Object> res = new LinkedHashMap<>();
             res.put("targetTable", targetTable);
             res.put("upstreamTables", allTables);
+            res.put("ctes", parsed.ctes());
             res.put("tableEdges", tableEdges);
             res.put("columnEdges", columnEdges);
             return res;
         } catch (Exception e) {
             throw new IllegalArgumentException("血缘解析入库失败: " + e.getMessage(), e);
+        }
+    }
+
+    private List<String> resolveTableColumns(String fullTableName) {
+        if (fullTableName == null || fullTableName.isBlank()) return List.of();
+        try {
+            String schema = "";
+            String tbl = fullTableName.trim();
+            int dot = tbl.lastIndexOf('.');
+            if (dot > 0) {
+                schema = tbl.substring(0, dot);
+                tbl = tbl.substring(dot + 1);
+            }
+            if (!schema.isBlank()) {
+                return metaJdbc.queryForList(
+                        "SELECT c.column_name FROM dmp_column_asset c " +
+                        "JOIN dmp_table_asset t ON c.table_id = t.id " +
+                        "WHERE LOWER(t.schema_name) = LOWER(?) AND LOWER(t.table_name) = LOWER(?) " +
+                        "ORDER BY c.ordinal_pos",
+                        String.class, schema, tbl);
+            }
+            return metaJdbc.queryForList(
+                    "SELECT c.column_name FROM dmp_column_asset c " +
+                    "JOIN dmp_table_asset t ON c.table_id = t.id " +
+                    "WHERE LOWER(t.table_name) = LOWER(?) ORDER BY c.ordinal_pos",
+                    String.class, tbl);
+        } catch (Exception ignored) {
+            return List.of();
         }
     }
 
@@ -155,6 +178,7 @@ public class LineageParserService {
     }
 
     private Map<String, Object> traceImpactInternal(String nodeId, String direction, int maxDepth, String lineageLevel) {
+        orchestratorService.ensureTransformTypeColumn();
         boolean isUpstream = "UPSTREAM".equalsIgnoreCase(direction);
         int limitDepth = Math.min(Math.max(maxDepth, 1), 6);
 
@@ -174,9 +198,9 @@ public class LineageParserService {
 
             String levelClause = (lineageLevel != null && !lineageLevel.isBlank()) ? " AND lineage_level = ?" : "";
             String query = isUpstream
-                    ? "SELECT lineage_level, upstream_type, upstream_id, downstream_type, downstream_id, transform_sql, source_job " +
+                    ? "SELECT lineage_level, upstream_type, upstream_id, downstream_type, downstream_id, transform_sql, transform_type, source_job " +
                       "FROM dmp_lineage_edge WHERE downstream_id = ?" + levelClause
-                    : "SELECT lineage_level, upstream_type, upstream_id, downstream_type, downstream_id, transform_sql, source_job " +
+                    : "SELECT lineage_level, upstream_type, upstream_id, downstream_type, downstream_id, transform_sql, transform_type, source_job " +
                       "FROM dmp_lineage_edge WHERE upstream_id = ?" + levelClause;
 
             List<Map<String, Object>> found = (lineageLevel != null && !lineageLevel.isBlank())
@@ -283,7 +307,6 @@ public class LineageParserService {
             edgeMap.put(e.get("upstream_id") + "->" + e.get("downstream_id"), e);
         }
 
-        // 构建带元信息的节点列表
         List<Map<String, Object>> nodeDetails = new ArrayList<>();
         for (String n : allNodes) {
             String tbl = extractTableFromColumnId(n);
@@ -298,7 +321,6 @@ public class LineageParserService {
             nodeDetails.add(nd);
         }
 
-        // 受影响下游字段与下游表
         List<String> affectedColumns = new ArrayList<>();
         Set<String> affectedTables = new LinkedHashSet<>();
         String rootTable = extractTableFromColumnId(cleanId);
@@ -312,7 +334,6 @@ public class LineageParserService {
             }
         }
 
-        // 用于关联检索指标与 DQC 的表与字段集合（包含根节点本身 + 全部下游影响节点）
         Set<String> impactScopeTables = new LinkedHashSet<>();
         if (!rootTable.isBlank()) impactScopeTables.add(rootTable.toLowerCase(Locale.ROOT));
         for (String t : affectedTables) impactScopeTables.add(t.toLowerCase(Locale.ROOT));
@@ -456,64 +477,6 @@ public class LineageParserService {
         result.put("upstreamGraph", traceImpact(primaryTable, "UPSTREAM", depth));
         result.put("recentDqcLogs", recentDqc);
         return result;
-    }
-
-    private void upsertEdge(String level, String upType, String upId, String downType, String downId, String sql, String job) {
-        List<Long> existing = metaJdbc.queryForList(
-                "SELECT id FROM dmp_lineage_edge WHERE lineage_level = ? AND upstream_type = ? AND upstream_id = ? AND downstream_type = ? AND downstream_id = ?",
-                Long.class, level, upType, upId, downType, downId);
-        if (!existing.isEmpty()) {
-            metaJdbc.update("UPDATE dmp_lineage_edge SET transform_sql = ?, source_job = ? WHERE id = ?",
-                    sql, job, existing.get(0));
-        } else {
-            metaJdbc.update(
-                    "INSERT INTO dmp_lineage_edge (lineage_level, upstream_type, upstream_id, downstream_type, downstream_id, transform_sql, source_job) " +
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    level, upType, upId, downType, downId, sql, job);
-        }
-    }
-
-    private Map<String, String> buildAliasMap(PlainSelect ps) {
-        Map<String, String> map = new LinkedHashMap<>();
-        registerFromItem(ps.getFromItem(), map);
-        if (ps.getJoins() != null) {
-            for (Join join : ps.getJoins()) {
-                registerFromItem(join.getFromItem(), map);
-            }
-        }
-        return map;
-    }
-
-    private void registerFromItem(FromItem item, Map<String, String> map) {
-        if (item instanceof Table t) {
-            String fullName = t.getFullyQualifiedName();
-            map.put(t.getName(), fullName);
-            if (t.getAlias() != null) {
-                map.put(t.getAlias().getName(), fullName);
-            }
-        }
-    }
-
-    private Set<String> extractSourceColumns(String expr, Map<String, String> aliasMap, String defaultTable) {
-        Set<String> cols = new LinkedHashSet<>();
-        Matcher m = QUALIFIED_COL.matcher(expr);
-        while (m.find()) {
-            String prefix = m.group(1);
-            String col = m.group(2);
-            String resolvedTable = aliasMap.getOrDefault(prefix, prefix);
-            cols.add(resolvedTable + "." + col);
-        }
-        if (cols.isEmpty() && defaultTable != null && expr.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
-            cols.add(defaultTable + "." + expr);
-        }
-        return cols;
-    }
-
-    private String deriveColumnName(String expr) {
-        if (expr.contains(".")) {
-            return expr.substring(expr.lastIndexOf('.') + 1).replaceAll("[^a-zA-Z0-9_]", "");
-        }
-        return expr.matches("^[a-zA-Z_][a-zA-Z0-9_]*$") ? expr : null;
     }
 
     private String extractTableFromColumnId(String colId) {

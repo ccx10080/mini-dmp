@@ -136,6 +136,23 @@ public class AlertNotificationService {
         return results;
     }
 
+    /**
+     * 按指定通道编码定向发送通知（供报表定时推送等业务复用飞书/钉钉/Webhook 通道）。
+     */
+    public Map<String, Object> sendToChannel(String channelCode, String sourceType, String sourceCode,
+                                             String title, String content) {
+        List<Map<String, Object>> rows;
+        if (channelCode != null && !channelCode.isBlank()) {
+            rows = metaJdbc.queryForList("SELECT * FROM dmp_alert_channel WHERE channel_code = ?", channelCode.trim());
+        } else {
+            rows = metaJdbc.queryForList("SELECT * FROM dmp_alert_channel WHERE enabled = TRUE ORDER BY id ASC LIMIT 1");
+        }
+        if (rows.isEmpty()) {
+            throw new IllegalArgumentException("推送通道不存在或未启用: " + channelCode);
+        }
+        return dispatchToChannel(rows.get(0), sourceType, sourceCode, title, content);
+    }
+
     public List<Map<String, Object>> listAlertLogs(int limit) {
         int safe = Math.min(Math.max(limit, 1), 100);
         return metaJdbc.queryForList("SELECT * FROM dmp_alert_log ORDER BY id DESC LIMIT ?", safe);

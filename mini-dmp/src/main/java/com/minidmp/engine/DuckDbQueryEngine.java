@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 public class DuckDbQueryEngine implements QueryEngineAdapter {
@@ -26,6 +27,7 @@ public class DuckDbQueryEngine implements QueryEngineAdapter {
 
     private final DuckDbConfig duckDbConfig;
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ConcurrentHashMap<String, Statement> runningStatements = new ConcurrentHashMap<>();
 
     public DuckDbQueryEngine(DuckDbConfig duckDbConfig) {
         this.duckDbConfig = duckDbConfig;
@@ -38,10 +40,21 @@ public class DuckDbQueryEngine implements QueryEngineAdapter {
 
     @Override
     public List<Map<String, Object>> executeQuery(DatasourceConfig config, String sql) {
+        return executeQuery(config, null, sql);
+    }
+
+    public List<Map<String, Object>> executeQuery(String traceId, String sql) {
+        return executeQuery(null, traceId, sql);
+    }
+
+    public List<Map<String, Object>> executeQuery(DatasourceConfig config, String traceId, String sql) {
         String jdbcUrl = (config == null || config.getJdbcUrl() == null || config.getJdbcUrl().isBlank())
                 ? null : config.getJdbcUrl();
         try (Connection conn = openConnection(jdbcUrl);
              Statement stmt = conn.createStatement()) {
+            if (traceId != null && !traceId.isBlank()) {
+                runningStatements.put(traceId, stmt);
+            }
             try {
                 stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
             } catch (Exception ignored) {
@@ -52,7 +65,30 @@ public class DuckDbQueryEngine implements QueryEngineAdapter {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("DuckDB query failed: " + e.getMessage(), e);
+        } finally {
+            if (traceId != null && !traceId.isBlank()) {
+                runningStatements.remove(traceId);
+            }
         }
+    }
+
+    /**
+     * M6.3 慢查询中止：根据 traceId 查找运行中的 DuckDB Statement 并调用 stmt.cancel() 释放执行资源。
+     */
+    public boolean cancelQuery(String traceId) {
+        if (traceId == null || traceId.isBlank()) return false;
+        Statement stmt = runningStatements.remove(traceId);
+        if (stmt == null) return false;
+        try {
+            stmt.cancel();
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public int activeQueryCount() {
+        return runningStatements.size();
     }
 
     @Override
@@ -75,7 +111,7 @@ public class DuckDbQueryEngine implements QueryEngineAdapter {
 
     /** 快捷方法：查询默认内置 DuckDB 数仓 */
     public List<Map<String, Object>> executeQuery(String sql) {
-        return executeQuery(null, sql);
+        return executeQuery((DatasourceConfig) null, null, sql);
     }
 
     /** 快捷方法：更新默认内置 DuckDB 数仓 */

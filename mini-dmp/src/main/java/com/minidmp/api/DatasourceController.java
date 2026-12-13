@@ -6,7 +6,10 @@ import com.minidmp.datasource.DatasourceService;
 import com.minidmp.datasource.DynamicJdbcDriverManager;
 import com.minidmp.datasource.model.DatasourceRequest;
 import com.minidmp.engine.JdbcConnectionPoolManager;
+import com.minidmp.governance.security.SecurityGatewayService;
+import com.minidmp.governance.security.spi.SecurityContext;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -25,15 +28,19 @@ public class DatasourceController {
     private final DatasourceHealthMonitorService healthMonitor;
     private final DynamicJdbcDriverManager driverManager;
     private final JdbcConnectionPoolManager poolManager;
+    private final SecurityGatewayService securityGatewayService;
 
+    @Autowired
     public DatasourceController(DatasourceService service,
                                 DatasourceHealthMonitorService healthMonitor,
                                 DynamicJdbcDriverManager driverManager,
-                                JdbcConnectionPoolManager poolManager) {
+                                JdbcConnectionPoolManager poolManager,
+                                @Autowired(required = false) SecurityGatewayService securityGatewayService) {
         this.service = service;
         this.healthMonitor = healthMonitor;
         this.driverManager = driverManager;
         this.poolManager = poolManager;
+        this.securityGatewayService = securityGatewayService;
     }
 
     @GetMapping("/pools")
@@ -128,7 +135,10 @@ public class DatasourceController {
     }
 
     @PostMapping("/{code}/query")
-    public Map<String, Object> runSql(@PathVariable String code, @RequestBody Map<String, Object> body) {
+    public Map<String, Object> runSql(@PathVariable String code,
+                                      @RequestBody Map<String, Object> body,
+                                      @RequestHeader(value = "X-User-Role", required = false) String userRole,
+                                      @RequestHeader(value = "X-User-Id", required = false) String userId) {
         String sql = String.valueOf(body.getOrDefault("sql", "")).trim().replaceAll(";+$", "");
         String engine = service.loadEngineType(code);
         boolean isNonSql = engine != null && NON_SQL_ENGINES.contains(engine.toLowerCase());
@@ -151,11 +161,25 @@ public class DatasourceController {
         }
 
         List<Map<String, Object>> rows = service.queryByCode(code, finalSql);
+        List<String> maskedColumns = List.of();
+        Map<String, String> appliedPolicies = Map.of();
+        if (securityGatewayService != null && userRole != null && !userRole.isBlank() && !rows.isEmpty()) {
+            SecurityContext ctx = SecurityContext.of(userId, userRole, Map.of(), "ADHOC_SQL");
+            SecurityGatewayService.ResultMaskOutcome outcome = securityGatewayService.maskResultSet(ctx, code, sql, rows);
+            rows = outcome.rows();
+            maskedColumns = outcome.maskedColumns();
+            appliedPolicies = outcome.appliedPolicies();
+        }
+
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("rowCount", rows.size());
         data.put("rows", rows);
         data.put("autoLimited", autoLimited);
         data.put("appliedLimit", autoLimited ? maxRows : null);
+        if (!maskedColumns.isEmpty()) {
+            data.put("maskedColumns", maskedColumns);
+            data.put("appliedPolicies", appliedPolicies);
+        }
         return ok(data);
     }
 

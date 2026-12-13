@@ -1,59 +1,9 @@
 <template>
   <div>
-    <!-- 顶部健康概览条 -->
-    <a-row :gutter="14" style="margin-bottom: 16px">
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">已纳管数据源</div>
-            <div class="dmp-kpi-value">{{ items.length }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(22, 93, 255, 0.1); color: #165dff">
-            <icon-storage />
-          </div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">连接健康</div>
-            <div class="dmp-kpi-value" style="color: #00b42a">{{ healthyCount }}</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(0, 180, 42, 0.1); color: #00b42a">
-            <icon-check-circle />
-          </div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">异常 / 待检测</div>
-            <div class="dmp-kpi-value" :style="{ color: failedCount > 0 ? '#f53f3f' : 'var(--dmp-text)' }">
-              {{ failedCount }} / {{ items.length - healthyCount - failedCount }}
-            </div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(255, 125, 0, 0.1); color: #ff7d00">
-            <icon-exclamation-circle />
-          </div>
-        </div>
-      </a-col>
-      <a-col :span="6">
-        <div class="dmp-kpi-card">
-          <div>
-            <div class="dmp-kpi-label">覆盖引擎类型</div>
-            <div class="dmp-kpi-value">{{ engineTypeCount }} 种</div>
-          </div>
-          <div class="dmp-kpi-icon" style="background: rgba(114, 46, 209, 0.1); color: #722ed1">
-            <icon-apps />
-          </div>
-        </div>
-      </a-col>
-    </a-row>
-
     <!-- 主列表卡片 -->
     <div class="dmp-card">
-      <div class="dmp-page-header" style="margin-bottom: 14px; flex-wrap: wrap; gap: 10px">
-        <a-space wrap>
+      <div class="dmp-page-header" style="margin-bottom: 12px; flex-wrap: wrap; gap: 10px">
+        <a-space wrap size="small">
           <a-input-search
             v-model="keyword"
             size="small"
@@ -61,28 +11,41 @@
             style="width: 220px"
             allow-clear
           />
-          <a-select v-model="categoryFilter" size="small" placeholder="全部分类" allow-clear style="width: 136px">
+          <a-select v-model="categoryFilter" size="small" placeholder="全部分类" allow-clear style="width: 132px">
             <a-option value="rdbms">关系型数据库</a-option>
             <a-option value="olap">分析型数仓</a-option>
             <a-option value="infra">缓存 / MQ / S3</a-option>
           </a-select>
-          <a-select v-model="engineFilter" size="small" placeholder="全部引擎" allow-clear style="width: 135px">
+          <a-select v-model="engineFilter" size="small" placeholder="全部引擎" allow-clear style="width: 132px">
             <a-option v-for="e in ENGINE_PRESETS" :key="e.value" :value="e.value">{{ e.label }}</a-option>
           </a-select>
-          <a-select v-model="envFilter" size="small" placeholder="全部环境" allow-clear style="width: 108px">
+          <a-select v-model="envFilter" size="small" placeholder="全部环境" allow-clear style="width: 102px">
             <a-option value="prod">PROD</a-option>
             <a-option value="test">TEST</a-option>
             <a-option value="dev">DEV</a-option>
           </a-select>
-          <a-button size="small" :loading="probingAll" @click="probeAll">一键全部探活</a-button>
-          <a-button size="small" @click="openPoolDrawer">连接池监控</a-button>
-          <a-button size="small" @click="openDriverDrawer">驱动插件</a-button>
-          <a-button size="small" @click="loadList">刷新</a-button>
         </a-space>
-        <a-button type="primary" size="small" @click="openModal()">
-          <template #icon><icon-plus /></template>
-          新增数据源
-        </a-button>
+        <a-space wrap size="small">
+          <a-space size="mini" style="margin-right: 4px">
+            <a-tag size="small" bordered>共 {{ items.length }}</a-tag>
+            <a-tag size="small" color="green" bordered>健康 {{ healthyCount }}</a-tag>
+            <a-tag v-if="failedCount > 0" size="small" color="red" bordered>异常 {{ failedCount }}</a-tag>
+            <a-tag size="small" color="purple" bordered>{{ engineTypeCount }} 种引擎</a-tag>
+          </a-space>
+          <a-button size="small" :loading="probingAll" @click="probeAll">一键探活</a-button>
+          <a-dropdown trigger="click">
+            <a-button size="small">运维与插件 ▾</a-button>
+            <template #content>
+              <a-doption @click="openPoolDrawer">连接池监控 (HikariCP)</a-doption>
+              <a-doption @click="openDriverDrawer">JDBC 驱动插件管理</a-doption>
+              <a-doption @click="loadList">刷新列表</a-doption>
+            </template>
+          </a-dropdown>
+          <a-button type="primary" size="small" @click="openModal()">
+            <template #icon><icon-plus /></template>
+            新增数据源
+          </a-button>
+        </a-space>
       </div>
 
       <a-table

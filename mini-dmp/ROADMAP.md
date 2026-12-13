@@ -80,3 +80,44 @@
 - [x] **多节点 DuckDB 存算分离**：落地 [ParquetStorageService.java](src/main/java/com/minidmp/engine/ParquetStorageService.java) 与 `/api/v1/storage/parquet/*` 接口，支持 ZSTD Parquet 导出及无状态内存 DuckDB 并发直读
 - [x] **外部高性能 OLAP 扩展**：实现 [OlapDialectQueryEngine.java](src/main/java/com/minidmp/engine/OlapDialectQueryEngine.java)，支持 StarRocks / Apache Doris / ClickHouse 路由适配
 - [x] **实时 CDC 与高速传输**：开放 `/api/v1/metrics/query/stream`（NDJSON / CSV 流式导出），并在 [production-ha-deployment.md](docs/production-ha-deployment.md) 中提供内嵌 Debezium Engine 实时 CDC 接入指南
+
+---
+
+## M6：多维分析生产级升级（P0 / P1 / P2，预估 24–30 人天）
+
+**核心目标**：对标主流商业/开源 BI（Tableau / Power BI / FineBI / Quick BI / Superset），补齐多维分析在查询语义深度、非可加指标真汇总、交互式 OLAP 钻取、ECharts 可视化引擎及团队协作治理上的关键差距。
+
+### 阶段与工期拆解
+
+| 子阶段 | 里程碑目标 | 核心改造范围 | 预估工期 |
+| :--- | :--- | :--- | :--- |
+| **M6.1（P0）** | 查询语义与数据准确性底座 | `MetricQueryRequest`、`SemanticSqlCompiler`、复合筛选/动态时间/真汇总/窗口下推 | **9–11 人天** |
+| **M6.2（P1）** | 交互式 OLAP 与可视化引擎升级 | 拆解 `AdhocAnalysisView.vue`、引入 ECharts、冻结透视表、层级下钻与明细穿透 | **9–11 人天** |
+| **M6.3（P2）** | 衍生计算、服务端协作与查询治理 | 临时计算字段、H2 持久化应用与短链、DuckDB 查询中止、AI 探索入口 | **6–8 人天** |
+
+### M6.1（P0）：查询语义与数据准确性底座（9–11 人天，已完成）
+
+- [x] **复合筛选器与级联候选值（2.5 人天）**：`MetricQueryRequest` 新增递归 `filterTree`（向后兼容旧 `filters`），支持 `EQ / NE / IN / NOT_IN / LIKE / NOT_LIKE / BETWEEN / IS_NULL / IS_NOT_NULL` 及 `AND/OR` 嵌套；`BiDataServiceController` 新增 `POST /api/v1/catalog/dimensions/values` 实现多维级联过滤与高基数远程模糊搜索
+- [x] **动态相对时间与同比/环比修复（2 人天）**：新增 `dateRangePreset`（`LAST_7D / LAST_30D / WTD / MTD / QTD / YTD / LAST_MONTH`）由服务端动态解析并移除前端硬编码基准日；修复 `SemanticSqlCompiler.compileCompareSql` 带时间维度时的关联错位（`prev_period` 时间列反向偏移对齐），并补充 `WOW` / `DOD`
+- [x] **`GROUPING SETS` 真汇总（2.5 人天）**：`MetricQueryRequest` 新增 `pivotTotalMode`（`NONE / ROW / COL / BOTH`）与行列维配置；`SemanticSqlCompiler` 编译 DuckDB 原生 `GROUP BY GROUPING SETS` 并返回 `_grouping_id`，解决 UV（`COUNT DISTINCT`）、客单价、转化率等非可加指标前端硬 `SUM` 失真问题
+- [x] **SQL 窗口函数下推与多列排序（2–3 人天）**：单列 `orderBy` 升级为 `sorts: List<SortSpec>`；新增 `tableCalcs`（`RANK / DENSE_RANK / RUNNING_SUM / PCT_OF_TOTAL`，支持 `partitionBy`）在 SQL 外层子查询执行窗口函数后再施加 `LIMIT`，消除截断计算误差
+- [x] **缓存键与预聚合边界治理**：Hazelcast 查询缓存键改为标准化 `compiledSql + userRole + userRegion` 的 SHA-256 摘要；遇到 `COUNT DISTINCT`、复杂 `OR` 或非可加衍生计算时显式回退动态 Join 并在 `meta.hitPreAgg` 标注原因
+
+**验收标准**：带时间维度的同比/环比结果准确；含 UV 与比率指标的透视表小计/总计与直接 SQL 聚合结果一致；复合筛选与级联搜索均通过自动化单测与接口验证。
+
+### M6.2（P1）：交互式 OLAP 与可视化引擎升级（9–11 人天，已完成）
+
+- [x] **前端组件模块化拆解（1 人天）**：将 `AdhocAnalysisView.vue` 按职责拆分为 `OlapShelfBar.vue`、`OlapPivotTable.vue`、`OlapChartPanel.vue`、`SqlAdhocPanel.vue` 与 `olapTypes.ts`
+- [x] **接入 ECharts 替换手写 SVG 图表（3.5 人天）**：`mini-dmp-web` 按需引入 `echarts`（6.1.0），覆盖分组/堆叠柱状、水平条形、多系列折线、堆叠面积、环形、双轴组合、散点、漏斗、热力图共 10 类图表，补齐坐标轴刻度、交互式 Tooltip、DataZoom 缩放、均值参考线/预警线、图例联动、点击下钻与 2x 高清 PNG 导出
+- [x] **透视表冻结、条件格式与层级钻取（3.5 人天）**：实现多级表头与行维列 `position: sticky` 双向冻结、`hierarchy_cfg` 预设层级下钻 + 自由下钻、独立数值格式与色阶/数据条/红绿灯条件格式；新增 `POST /api/v1/metrics/drillthrough` 单元格明细穿透（严格套用 RLS/CLS 权限隔离与明细抽屉导出）
+- [x] **多级表头 Excel 导出与 Undo/Redo（1.5–2 人天）**：引入 `xlsx`（0.18.5）原样导出带合并单元格的多级表头交叉透视表；维护 30 步分析状态快照栈支持 `Cmd/Ctrl + Z` 撤销与 `Cmd/Ctrl + Shift + Z` 重做
+
+**验收标准**：10 种以上主流图表可一键切换且支持点击下钻；多级交叉透视表滚动时行列头稳定冻结，导出的 `.xlsx` 保留完整合并表头结构。
+
+### M6.3（P2）：衍生计算、服务端协作与查询治理（6–8 人天，已完成）
+
+- [x] **画布临时计算字段与动态聚合切换（2.5 人天）**：`MetricQueryRequest` 新增 `adHocMetrics`，在 `SemanticSqlCompiler` 实现逐 Token 表达式白名单校验（仅允许当前模型已发布指标 + 安全算术与聚合函数 `SUM / AVG / COUNT / COUNT_DISTINCT / MAX / MIN`），前端支持在画布指标架临时创建派生指标或动态聚合字段并直接参与透视表与图表
+- [x] **数据应用与 SQL 历史服务端持久化（2 人天）**：在 `schema-h2.sql` 新增 `dmp_data_app` 与 `dmp_sql_history` 表，新增 `DataAppController` 提供 `/api/v1/apps` CRUD、8 位短链分享（`/api/v1/apps/share` & `/api/v1/apps/short/{code}`）与 `/api/v1/sql-history` 持久化接口，前端 `dataAppsStore.ts`、`DataAppsView.vue`、`AdhocAnalysisView.vue` 与 `SqlAdhocPanel.vue` 均已完成迁移并保留离线降级
+- [x] **慢查询中止（Query Cancellation）（2–3 人天）**：`DuckDbQueryEngine` 按 `traceId` 注册运行中 `Statement` 并开放 `POST /api/v1/metrics/query/{traceId}/cancel` 调用 `stmt.cancel()`，前端多维查询联动 `AbortController` 与顶部「中止查询」按钮即时取消并释放执行资源
+
+**验收标准**：分析卡片与查询历史支持跨设备持久化与短链共享；长时间查询可从前端即时中止并释放 DuckDB 执行资源。

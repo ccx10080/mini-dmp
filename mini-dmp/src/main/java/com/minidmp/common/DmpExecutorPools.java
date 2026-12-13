@@ -26,6 +26,7 @@ public class DmpExecutorPools {
     private static final ThreadPoolExecutor SYNC_SHARD_POOL = buildPool("dmp-sync-shard", 4, 16, 256);
     private static final ThreadPoolExecutor WORKFLOW_DAG_POOL = buildPool("dmp-wf-dag", 4, 12, 128);
     private static final ThreadPoolExecutor ETL_MDI_POOL = buildPool("dmp-etl-mdi", 4, 12, 128);
+    private static final ThreadPoolExecutor REPORT_ASYNC_POOL = buildPool("dmp-report-async", 2, 6, 64);
     private static final ScheduledThreadPoolExecutor CDC_SCHEDULER_POOL = buildScheduledPool("dmp-cdc-sched", 4);
 
     public static ExecutorService syncBatchPool() {
@@ -44,6 +45,10 @@ public class DmpExecutorPools {
         return ETL_MDI_POOL;
     }
 
+    public static ExecutorService reportAsyncPool() {
+        return REPORT_ASYNC_POOL;
+    }
+
     public static ScheduledExecutorService cdcScheduler() {
         return CDC_SCHEDULER_POOL;
     }
@@ -54,6 +59,7 @@ public class DmpExecutorPools {
         stats.put("syncShard", describe(SYNC_SHARD_POOL));
         stats.put("workflowDag", describe(WORKFLOW_DAG_POOL));
         stats.put("etlMdi", describe(ETL_MDI_POOL));
+        stats.put("reportAsync", describe(REPORT_ASYNC_POOL));
         stats.put("cdcScheduler", describe(CDC_SCHEDULER_POOL));
         return stats;
     }
@@ -106,6 +112,7 @@ public class DmpExecutorPools {
         SYNC_SHARD_POOL.shutdown();
         WORKFLOW_DAG_POOL.shutdown();
         ETL_MDI_POOL.shutdown();
+        REPORT_ASYNC_POOL.shutdown();
         CDC_SCHEDULER_POOL.shutdownNow();
     }
 }

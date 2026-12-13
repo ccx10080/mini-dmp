@@ -23,6 +23,7 @@ import com.minidmp.scheduler.AlertNotificationService;
 import com.minidmp.sync.DataIntegrationService;
 import com.minidmp.workflow.DataCleanExecutor;
 import com.minidmp.workflow.WorkflowDagEngine;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -35,7 +36,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:dmp_test;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1",
-        "mini-dmp.duckdb.path=/tmp/dmp_ut_dw.duckdb"
+        "mini-dmp.duckdb.db-path=/tmp/dmp_ut_dw.duckdb",
+        "mini-dmp.hazelcast.cluster-name=mini-dmp-it-cluster"
 })
 class MiniDmpIntegrationTest {
 
@@ -92,6 +94,13 @@ class MiniDmpIntegrationTest {
 
     @Autowired
     private CdcEngineService cdcEngineService;
+
+    @BeforeEach
+    void isolateLocalDuckDbDatasource() {
+        metaJdbc.update(
+                "UPDATE dmp_datasource SET connection_cfg = ? WHERE code = 'ds_local_duckdb'",
+                "{\"jdbcUrl\":\"jdbc:duckdb:/tmp/dmp_ut_dw.duckdb\"}");
+    }
 
     @Test
     void testDatasourceProbe() {
@@ -162,10 +171,11 @@ class MiniDmpIntegrationTest {
 
     @Test
     void testPreAggQueryRewriteAndTimeGranularityAndYoY() {
+        // 1. 严格可加指标（pay_amount）按月上卷应命中 DWS 预聚合表
         MetricQueryRequest preAggReq = new MetricQueryRequest();
         preAggReq.setModelCode("sm_trade_order");
         preAggReq.setDimensions(List.of("pay_date", "region_name"));
-        preAggReq.setMetrics(List.of("pay_amount", "paid_order_cnt"));
+        preAggReq.setMetrics(List.of("pay_amount"));
         preAggReq.setTimeGranularity("month");
 
         CompiledQuery compiled = sqlCompiler.compileQuery(preAggReq, null, Map.of());
@@ -173,6 +183,18 @@ class MiniDmpIntegrationTest {
         assertTrue(compiled.sql().contains("DATE_TRUNC('month', pay_date)"));
         List<Map<String, Object>> preAggRows = duckDbQueryEngine.executeQuery(compiled.sql());
         assertFalse(preAggRows.isEmpty());
+
+        // 2. 包含非可加指标（paid_order_cnt = COUNT(DISTINCT t.order_id)）时应自动回退明细表防止二次聚合失真
+        MetricQueryRequest nonAddReq = new MetricQueryRequest();
+        nonAddReq.setModelCode("sm_trade_order");
+        nonAddReq.setDimensions(List.of("pay_date", "region_name"));
+        nonAddReq.setMetrics(List.of("pay_amount", "paid_order_cnt"));
+        nonAddReq.setTimeGranularity("month");
+
+        CompiledQuery nonAddCompiled = sqlCompiler.compileQuery(nonAddReq, null, Map.of());
+        assertNull(nonAddCompiled.hitPreAgg());
+        List<Map<String, Object>> nonAddRows = duckDbQueryEngine.executeQuery(nonAddCompiled.sql());
+        assertFalse(nonAddRows.isEmpty());
 
         MetricQueryRequest yoyReq = new MetricQueryRequest();
         yoyReq.setModelCode("sm_trade_order");

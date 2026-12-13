@@ -35,11 +35,12 @@ class ExecutorAndGovernancePhase3Test {
         assertTrue(cdcThread.get().endsWith(":true"));
 
         Map<String, Object> stats = DmpExecutorPools.getPoolStats();
-        assertEquals(5, stats.size());
+        assertEquals(6, stats.size());
         assertTrue(stats.containsKey("syncBatch"));
         assertTrue(stats.containsKey("syncShard"));
         assertTrue(stats.containsKey("workflowDag"));
         assertTrue(stats.containsKey("etlMdi"));
+        assertTrue(stats.containsKey("reportAsync"));
         assertTrue(stats.containsKey("cdcScheduler"));
     }
 
