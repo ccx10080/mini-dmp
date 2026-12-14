@@ -71,6 +71,38 @@ public class EtlController {
         return ok(etlTransformService.executeTransform(code, "MANUAL"));
     }
 
+    @PostMapping("/transforms/{code}/stream/start")
+    public Map<String, Object> startStreamingTransform(
+            @PathVariable String code,
+            @RequestBody(required = false) Map<String, Object> body) {
+        return ok(etlTransformService.startStreamingTransform(code, body));
+    }
+
+    @PostMapping("/transforms/{code}/stream/stop")
+    public Map<String, Object> stopStreamingTransform(@PathVariable String code) {
+        return ok(etlTransformService.stopStreamingTransform(code));
+    }
+
+    @GetMapping("/transforms/{code}/stream/status")
+    public Map<String, Object> getStreamingStatus(@PathVariable String code) {
+        return ok(etlTransformService.getStreamingStatus(code));
+    }
+
+    @GetMapping("/streams/running")
+    public Map<String, Object> listRunningStreams() {
+        return ok(Map.of("items", etlTransformService.listRunningStreams()));
+    }
+
+    @GetMapping("/checkpoints")
+    public Map<String, Object> listCheckpoints(@RequestParam(required = false) String transformCode) {
+        return ok(Map.of("items", etlTransformService.listCheckpoints(transformCode)));
+    }
+
+    @DeleteMapping("/checkpoints/{transformCode}")
+    public Map<String, Object> resetCheckpoint(@PathVariable String transformCode) {
+        return ok(etlTransformService.resetCheckpoint(transformCode));
+    }
+
     @GetMapping("/logs")
     public Map<String, Object> listLogs(
             @RequestParam(required = false) String transformCode,

@@ -4,16 +4,28 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.minidmp.env.EnvironmentContext;
 import com.minidmp.env.EnvironmentService;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 可视化 ETL 转换（Kettle + Apache Hop 风格）元数据管理与多引擎执行服务：
@@ -31,6 +43,14 @@ public class EtlTransformService {
     private final EtlStreamEngine streamEngine;
     private final EtlSqlPushdownCompiler sqlPushdownCompiler;
     private final EnvironmentService environmentService;
+    private EtlCheckpointService checkpointService;
+
+    private final ConcurrentHashMap<String, StreamingJobState> runningStreams = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService streamScheduler = Executors.newScheduledThreadPool(4, r -> {
+        Thread t = new Thread(r, "etl-streaming-runner");
+        t.setDaemon(true);
+        return t;
+    });
 
     public EtlTransformService(JdbcTemplate metaJdbc,
                                ObjectMapper objectMapper,
@@ -44,6 +64,19 @@ public class EtlTransformService {
         this.streamEngine = streamEngine;
         this.sqlPushdownCompiler = sqlPushdownCompiler;
         this.environmentService = environmentService;
+    }
+
+    @Autowired(required = false)
+    public void setCheckpointService(EtlCheckpointService checkpointService) {
+        this.checkpointService = checkpointService;
+    }
+
+    @PreDestroy
+    public void shutdownStreams() {
+        for (StreamingJobState st : runningStreams.values()) {
+            st.stop();
+        }
+        streamScheduler.shutdownNow();
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -85,6 +118,8 @@ public class EtlTransformService {
 
             // 兼容老库自动补列
             safeAlter("ALTER TABLE dmp_etl_transform ADD COLUMN IF NOT EXISTS run_config VARCHAR(32) DEFAULT 'LOCAL_STREAM'");
+            safeAlter("ALTER TABLE dmp_etl_transform ADD COLUMN IF NOT EXISTS flush_interval_ms INT DEFAULT 1000");
+            safeAlter("ALTER TABLE dmp_etl_transform ADD COLUMN IF NOT EXISTS channel_capacity INT DEFAULT 16");
             safeAlter("ALTER TABLE dmp_etl_execution_log ADD COLUMN IF NOT EXISTS run_config VARCHAR(32) DEFAULT 'LOCAL_STREAM'");
             safeAlter("ALTER TABLE dmp_etl_execution_log ADD COLUMN IF NOT EXISTS engine_used VARCHAR(32) DEFAULT 'LOCAL_STREAM'");
             safeAlter("ALTER TABLE dmp_etl_execution_log ADD COLUMN IF NOT EXISTS error_samples_json CLOB");
@@ -172,7 +207,9 @@ public class EtlTransformService {
         }
         Map<String, Object> graph = (Map<String, Object>) body.getOrDefault("graph", Map.of("nodes", List.of(), "edges", List.of()));
         String graphJson = toJson(graph);
-        int batchSize = body.get("batchSize") instanceof Number n ? Math.max(100, n.intValue()) : 2000;
+        int batchSize = body.get("batchSize") instanceof Number n ? Math.max(1, n.intValue()) : 2000;
+        int flushIntervalMs = body.get("flushIntervalMs") instanceof Number n ? Math.max(0, Math.min(n.intValue(), 60000)) : 1000;
+        int channelCapacity = body.get("channelCapacity") instanceof Number n ? Math.max(1, Math.min(n.intValue(), 256)) : 16;
         long maxRowsPerSec = body.get("maxRowsPerSec") instanceof Number n ? Math.max(0L, n.longValue()) : 0L;
         long maxBytesPerSec = body.get("maxBytesPerSec") instanceof Number n ? Math.max(0L, n.longValue()) : 0L;
         long maxErrorRecords = body.get("maxErrorRecords") instanceof Number n ? Math.max(0L, n.longValue()) : 1000L;
@@ -182,14 +219,14 @@ public class EtlTransformService {
         if (!existing.isEmpty()) {
             metaJdbc.update(
                     "UPDATE dmp_etl_transform SET transform_name=?, description=?, graph_json=?, run_config=?, batch_size=?, " +
-                    "max_rows_per_sec=?, max_bytes_per_sec=?, max_error_records=?, max_error_pct=?, updated_at=CURRENT_TIMESTAMP " +
+                    "flush_interval_ms=?, channel_capacity=?, max_rows_per_sec=?, max_bytes_per_sec=?, max_error_records=?, max_error_pct=?, updated_at=CURRENT_TIMESTAMP " +
                     "WHERE transform_code=?",
-                    name, desc, graphJson, runConfig, batchSize, maxRowsPerSec, maxBytesPerSec, maxErrorRecords, maxErrorPct, code);
+                    name, desc, graphJson, runConfig, batchSize, flushIntervalMs, channelCapacity, maxRowsPerSec, maxBytesPerSec, maxErrorRecords, maxErrorPct, code);
         } else {
             metaJdbc.update(
                     "INSERT INTO dmp_etl_transform (transform_code, transform_name, description, graph_json, run_config, batch_size, " +
-                    "max_rows_per_sec, max_bytes_per_sec, max_error_records, max_error_pct) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    code, name, desc, graphJson, runConfig, batchSize, maxRowsPerSec, maxBytesPerSec, maxErrorRecords, maxErrorPct);
+                    "flush_interval_ms, channel_capacity, max_rows_per_sec, max_bytes_per_sec, max_error_records, max_error_pct) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    code, name, desc, graphJson, runConfig, batchSize, flushIntervalMs, channelCapacity, maxRowsPerSec, maxBytesPerSec, maxErrorRecords, maxErrorPct);
         }
         return enrichRow(metaJdbc.queryForMap("SELECT * FROM dmp_etl_transform WHERE transform_code = ?", code));
     }
@@ -273,15 +310,17 @@ public class EtlTransformService {
                         fallback.status(), fallback.totalReadRows(), fallback.totalWrittenRows(),
                         fallback.totalErrorRows(), fallback.durationMs(),
                         "[ELT 自动回退流式：" + compiled.reason() + "] " + fallback.message(),
-                        fallback.stepMetrics(), fallback.errorSamples(), "LOCAL_STREAM_FALLBACK", "");
+                        fallback.stepMetrics(), fallback.errorSamples(), "LOCAL_STREAM_FALLBACK", "",
+                        fallback.runtimeStats());
             }
         } else {
-            EtlStreamEngine.ExecutionOutcome raw = streamEngine.execute(
-                    envGraph, batchSize, maxRowsPerSec, maxBytesPerSec, maxErrorRecords, maxErrorPct);
+            EtlStreamEngine.ExecutionOutcome raw = streamEngine.executeWithCheckpoint(
+                    transformCode, envGraph, batchSize, maxRowsPerSec, maxBytesPerSec, maxErrorRecords, maxErrorPct);
             String eng = "CLUSTER_DISTRIBUTED".equals(runConfig) ? "CLUSTER_DISTRIBUTED" : "LOCAL_STREAM";
             outcome = new EtlStreamEngine.ExecutionOutcome(
                     raw.status(), raw.totalReadRows(), raw.totalWrittenRows(), raw.totalErrorRows(),
-                    raw.durationMs(), raw.message(), raw.stepMetrics(), raw.errorSamples(), eng, raw.compiledSql());
+                    raw.durationMs(), raw.message(), raw.stepMetrics(), raw.errorSamples(), eng, raw.compiledSql(),
+                    raw.runtimeStats());
         }
 
         if (persistLog) {
@@ -309,6 +348,7 @@ public class EtlTransformService {
         res.put("message", outcome.message());
         res.put("stepMetrics", outcome.stepMetrics());
         res.put("errorSamples", outcome.errorSamples());
+        res.put("runtimeStats", outcome.runtimeStats());
         return res;
     }
 
@@ -323,6 +363,236 @@ public class EtlTransformService {
             out.put("errorSamples", parseList(String.valueOf(r.get("error_samples_json"))));
             return out;
         }).toList();
+    }
+
+    // ========== 长驻流式作业管理（定时攒批 flushIntervalMs + 独立 Checkpoint 续传） ==========
+
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> startStreamingTransform(String transformCode, Map<String, Object> options) {
+        Map<String, Object> row = metaJdbc.queryForMap("SELECT * FROM dmp_etl_transform WHERE transform_code = ?", transformCode);
+        Map<String, Object> graph = new LinkedHashMap<>(parseMap(String.valueOf(row.get("graph_json"))));
+        List<Map<String, Object>> nodes = (List<Map<String, Object>>) graph.getOrDefault("nodes", List.of());
+        boolean hasStreamSource = nodes.stream().anyMatch(n -> {
+            String t = str(n.get("type")).toUpperCase();
+            return "CDC_INPUT".equals(t) || "KAFKA_INPUT".equals(t);
+        });
+        boolean forceStream = options != null && Boolean.TRUE.equals(options.get("forceStream"));
+        if (!hasStreamSource && !forceStream) {
+            throw new IllegalArgumentException("当前画布不含 CDC_INPUT 或 KAFKA_INPUT 流式输入算子，请先添加流式输入节点");
+        }
+
+        StreamingJobState existing = runningStreams.get(transformCode);
+        if (existing != null && "RUNNING".equals(existing.status)) {
+            return existing.snapshot(listCheckpoints(transformCode));
+        }
+
+        int batchSize = row.get("batch_size") instanceof Number n ? Math.max(1, n.intValue()) : 500;
+        long flushIntervalMs = options != null && options.get("flushIntervalMs") instanceof Number n
+                ? Math.max(50L, Math.min(n.longValue(), 60_000L))
+                : (row.get("flush_interval_ms") instanceof Number n ? Math.max(50L, n.longValue()) : 1000L);
+        int channelCapacity = options != null && options.get("channelCapacity") instanceof Number n
+                ? Math.max(1, Math.min(n.intValue(), 256))
+                : (row.get("channel_capacity") instanceof Number n ? Math.max(1, n.intValue()) : 16);
+        long pollIntervalMs = options != null && options.get("pollIntervalMs") instanceof Number n
+                ? Math.max(150L, Math.min(n.longValue(), 60_000L))
+                : Math.max(300L, flushIntervalMs);
+        long maxRowsPerSec = row.get("max_rows_per_sec") instanceof Number n ? Math.max(0L, n.longValue()) : 0L;
+        long maxBytesPerSec = row.get("max_bytes_per_sec") instanceof Number n ? Math.max(0L, n.longValue()) : 0L;
+        long maxErrorRecords = row.get("max_error_records") instanceof Number n ? Math.max(0L, n.longValue()) : 1000L;
+        double maxErrorPct = row.get("max_error_pct") instanceof Number n ? Math.max(0.0, n.doubleValue()) : 10.0;
+
+        graph.put("flushIntervalMs", flushIntervalMs);
+        graph.put("channelCapacity", channelCapacity);
+        String activeEnv = EnvironmentContext.currentEnv();
+
+        StreamingJobState state = new StreamingJobState(transformCode, flushIntervalMs, pollIntervalMs, channelCapacity);
+        runningStreams.put(transformCode, state);
+
+        ScheduledFuture<?> future = streamScheduler.scheduleWithFixedDelay(() -> {
+            if (!state.running.get() || !state.tickLock.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                Map<String, Object> envGraph = environmentService.applyEnvToEtlGraph(activeEnv, graph);
+                EtlStreamEngine.ExecutionOutcome out = streamEngine.executeWithCheckpoint(
+                        transformCode, envGraph, batchSize, maxRowsPerSec, maxBytesPerSec, maxErrorRecords, maxErrorPct);
+                state.recordTick(out);
+            } catch (Exception e) {
+                state.lastMessage = "流式微批异常: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                log.warn("Streaming transform {} tick failed: {}", transformCode, state.lastMessage);
+            } finally {
+                state.tickLock.set(false);
+            }
+        }, 0L, pollIntervalMs, TimeUnit.MILLISECONDS);
+        state.future = future;
+
+        return state.snapshot(listCheckpoints(transformCode));
+    }
+
+    public Map<String, Object> stopStreamingTransform(String transformCode) {
+        StreamingJobState state = runningStreams.get(transformCode);
+        if (state != null) {
+            state.stop();
+        }
+        if (checkpointService != null) {
+            checkpointService.updateStatus(transformCode, "PAUSED");
+        }
+        return getStreamingStatus(transformCode);
+    }
+
+    public Map<String, Object> getStreamingStatus(String transformCode) {
+        List<Map<String, Object>> checkpoints = listCheckpoints(transformCode);
+        StreamingJobState state = runningStreams.get(transformCode);
+        if (state != null) {
+            return state.snapshot(checkpoints);
+        }
+        Map<String, Object> idle = new LinkedHashMap<>();
+        idle.put("transformCode", transformCode);
+        idle.put("status", "IDLE");
+        idle.put("ticks", 0L);
+        idle.put("totalReadRows", 0L);
+        idle.put("totalWrittenRows", 0L);
+        idle.put("totalErrorRows", 0L);
+        idle.put("changelogCounts", Map.of("insert", 0L, "update", 0L, "delete", 0L));
+        idle.put("backpressureEvents", 0L);
+        idle.put("backpressureWaitMs", 0L);
+        idle.put("peakChannelDepth", 0);
+        idle.put("lastCheckpointOffset", checkpoints.isEmpty() ? "" : str(checkpoints.get(0).get("checkpointOffset")));
+        idle.put("checkpoints", checkpoints);
+        idle.put("stepMetrics", List.of());
+        return idle;
+    }
+
+    public List<Map<String, Object>> listRunningStreams() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (var entry : runningStreams.entrySet()) {
+            out.add(entry.getValue().snapshot(listCheckpoints(entry.getKey())));
+        }
+        return out;
+    }
+
+    public List<Map<String, Object>> listCheckpoints(String transformCode) {
+        if (checkpointService == null) {
+            return List.of();
+        }
+        return checkpointService.listCheckpoints(transformCode);
+    }
+
+    public Map<String, Object> resetCheckpoint(String transformCode) {
+        int deleted = checkpointService == null ? 0 : checkpointService.resetCheckpoint(transformCode);
+        StreamingJobState state = runningStreams.get(transformCode);
+        if (state != null) {
+            state.lastCheckpointOffset = "";
+        }
+        return Map.of("transformCode", transformCode, "deletedCheckpoints", deleted);
+    }
+
+    private static class StreamingJobState {
+        final String transformCode;
+        final long flushIntervalMs;
+        final long pollIntervalMs;
+        final int channelCapacity;
+        final String startedAt = LocalDateTime.now().toString();
+        final AtomicBoolean running = new AtomicBoolean(true);
+        final AtomicBoolean tickLock = new AtomicBoolean(false);
+        final AtomicLong ticks = new AtomicLong(0);
+        final AtomicLong totalReadRows = new AtomicLong(0);
+        final AtomicLong totalWrittenRows = new AtomicLong(0);
+        final AtomicLong totalErrorRows = new AtomicLong(0);
+        final AtomicLong changelogInserts = new AtomicLong(0);
+        final AtomicLong changelogUpdates = new AtomicLong(0);
+        final AtomicLong changelogDeletes = new AtomicLong(0);
+        final AtomicLong backpressureEvents = new AtomicLong(0);
+        final AtomicLong backpressureWaitMs = new AtomicLong(0);
+        final AtomicInteger peakChannelDepth = new AtomicInteger(0);
+        final AtomicLong flushCount = new AtomicLong(0);
+        final AtomicLong timeTriggeredFlushes = new AtomicLong(0);
+        volatile String status = "RUNNING";
+        volatile String lastTickAt = "";
+        volatile String lastCheckpointOffset = "";
+        volatile String lastMessage = "流式微批作业已启动";
+        volatile List<EtlModels.StepMetrics> latestStepMetrics = List.of();
+        volatile ScheduledFuture<?> future;
+
+        StreamingJobState(String transformCode, long flushIntervalMs, long pollIntervalMs, int channelCapacity) {
+            this.transformCode = transformCode;
+            this.flushIntervalMs = flushIntervalMs;
+            this.pollIntervalMs = pollIntervalMs;
+            this.channelCapacity = channelCapacity;
+        }
+
+        @SuppressWarnings("unchecked")
+        void recordTick(EtlStreamEngine.ExecutionOutcome out) {
+            ticks.incrementAndGet();
+            lastTickAt = LocalDateTime.now().toString();
+            totalReadRows.addAndGet(out.totalReadRows());
+            totalWrittenRows.addAndGet(out.totalWrittenRows());
+            totalErrorRows.addAndGet(out.totalErrorRows());
+            latestStepMetrics = out.stepMetrics() == null ? List.of() : out.stepMetrics();
+            lastMessage = out.message();
+            Map<String, Object> rs = out.runtimeStats();
+            if (rs != null) {
+                Object off = rs.get("lastCheckpointOffset");
+                if (off != null && !String.valueOf(off).isBlank()) {
+                    lastCheckpointOffset = String.valueOf(off);
+                }
+                if (rs.get("flushCount") instanceof Number n) flushCount.addAndGet(n.longValue());
+                if (rs.get("timeTriggeredFlushes") instanceof Number n) timeTriggeredFlushes.addAndGet(n.longValue());
+                if (rs.get("changelogCounts") instanceof Map<?, ?> cl) {
+                    if (cl.get("insert") instanceof Number n) changelogInserts.addAndGet(n.longValue());
+                    if (cl.get("update") instanceof Number n) changelogUpdates.addAndGet(n.longValue());
+                    if (cl.get("delete") instanceof Number n) changelogDeletes.addAndGet(n.longValue());
+                }
+                if (rs.get("channels") instanceof List<?> chs) {
+                    for (Object chObj : chs) {
+                        if (chObj instanceof Map<?, ?> cm) {
+                            if (cm.get("backpressureEvents") instanceof Number n) backpressureEvents.addAndGet(n.longValue());
+                            if (cm.get("backpressureWaitMs") instanceof Number n) backpressureWaitMs.addAndGet(n.longValue());
+                            if (cm.get("peakDepth") instanceof Number n) peakChannelDepth.accumulateAndGet(n.intValue(), Math::max);
+                        }
+                    }
+                }
+            }
+        }
+
+        void stop() {
+            running.set(false);
+            status = "STOPPED";
+            lastMessage = "流式作业已手动停止";
+            if (future != null) {
+                future.cancel(false);
+            }
+        }
+
+        Map<String, Object> snapshot(List<Map<String, Object>> checkpoints) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("transformCode", transformCode);
+            m.put("status", status);
+            m.put("startedAt", startedAt);
+            m.put("lastTickAt", lastTickAt);
+            m.put("ticks", ticks.get());
+            m.put("flushIntervalMs", flushIntervalMs);
+            m.put("pollIntervalMs", pollIntervalMs);
+            m.put("channelCapacity", channelCapacity);
+            m.put("flushCount", flushCount.get());
+            m.put("timeTriggeredFlushes", timeTriggeredFlushes.get());
+            m.put("totalReadRows", totalReadRows.get());
+            m.put("totalWrittenRows", totalWrittenRows.get());
+            m.put("totalErrorRows", totalErrorRows.get());
+            m.put("changelogCounts", Map.of(
+                    "insert", changelogInserts.get(),
+                    "update", changelogUpdates.get(),
+                    "delete", changelogDeletes.get()
+            ));
+            m.put("backpressureEvents", backpressureEvents.get());
+            m.put("backpressureWaitMs", backpressureWaitMs.get());
+            m.put("peakChannelDepth", peakChannelDepth.get());
+            m.put("lastCheckpointOffset", lastCheckpointOffset);
+            m.put("lastMessage", lastMessage);
+            m.put("stepMetrics", latestStepMetrics);
+            m.put("checkpoints", checkpoints);
+            return m;
+        }
     }
 
     private Map<String, Object> enrichRow(Map<String, Object> row) {

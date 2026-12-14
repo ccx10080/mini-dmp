@@ -1460,6 +1460,28 @@ export const dmpApi = {
     ),
   runEtlTransform: (code: string) =>
     apiRequest<any>(`/api/v1/etl/transforms/${encodeURIComponent(code)}/run`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
+  startEtlStream: (
+    code: string,
+    body?: { flushIntervalMs?: number; pollIntervalMs?: number; channelCapacity?: number }
+  ) =>
+    apiRequest<any>(`/api/v1/etl/transforms/${encodeURIComponent(code)}/stream/start`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  stopEtlStream: (code: string) =>
+    apiRequest<any>(`/api/v1/etl/transforms/${encodeURIComponent(code)}/stream/stop`, { method: 'POST' }),
+  getEtlStreamStatus: (code: string) =>
+    apiRequest<any>(`/api/v1/etl/transforms/${encodeURIComponent(code)}/stream/status`),
+  listRunningEtlStreams: () => apiRequest<{ items: any[] }>('/api/v1/etl/streams/running'),
+  listEtlCheckpoints: (transformCode?: string) =>
+    apiRequest<{ items: any[] }>(
+      `/api/v1/etl/checkpoints${transformCode ? `?transformCode=${encodeURIComponent(transformCode)}` : ''}`
+    ),
+  resetEtlCheckpoint: (code: string) =>
+    apiRequest<{ transformCode: string; deletedCheckpoints: number }>(
+      `/api/v1/etl/checkpoints/${encodeURIComponent(code)}`,
+      { method: 'DELETE' }
+    ),
   listEtlLogs: (transformCode?: string) =>
     apiRequest<{ items: any[] }>(
       `/api/v1/etl/logs${transformCode ? `?transformCode=${encodeURIComponent(transformCode)}` : ''}`

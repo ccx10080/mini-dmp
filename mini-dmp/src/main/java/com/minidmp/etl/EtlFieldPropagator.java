@@ -123,6 +123,8 @@ public class EtlFieldPropagator {
             case "TABLE_INPUT" -> introspectTableInput(stepId, cfg);
             case "FILE_INPUT" -> introspectFileInput(stepId, cfg);
             case "HTTP_INPUT" -> introspectHttpInput(stepId, cfg);
+            case "CDC_INPUT" -> introspectCdcInput(stepId, cfg);
+            case "KAFKA_INPUT" -> introspectKafkaInput(stepId, cfg);
             case "JSON_EXTRACT" -> {
                 List<EtlModels.FieldMeta> out = new ArrayList<>(inputFields);
                 Set<String> seen = new HashSet<>();
@@ -279,6 +281,40 @@ public class EtlFieldPropagator {
             if (!sample.isEmpty()) {
                 List<EtlModels.FieldMeta> out = new ArrayList<>();
                 for (var entry : sample.get(0).entrySet()) {
+                    String dt = entry.getValue() instanceof Number ? "DOUBLE" : "VARCHAR";
+                    out.add(new EtlModels.FieldMeta(entry.getKey(), dt, stepId));
+                }
+                return out;
+            }
+        } catch (Exception ignored) {
+        }
+        return List.of();
+    }
+
+    private List<EtlModels.FieldMeta> introspectCdcInput(String stepId, Map<String, Object> cfg) {
+        try {
+            List<Map<String, Object>> sample = etlStreamEngine.readCdcInputPreview(cfg, 1);
+            if (!sample.isEmpty()) {
+                List<EtlModels.FieldMeta> out = new ArrayList<>();
+                for (var entry : sample.get(0).entrySet()) {
+                    if ("_row_kind".equals(entry.getKey()) || "_cdc_offset".equals(entry.getKey())) continue;
+                    String dt = entry.getValue() instanceof Number ? "DOUBLE" : "VARCHAR";
+                    out.add(new EtlModels.FieldMeta(entry.getKey(), dt, stepId));
+                }
+                return out;
+            }
+        } catch (Exception ignored) {
+        }
+        return List.of();
+    }
+
+    private List<EtlModels.FieldMeta> introspectKafkaInput(String stepId, Map<String, Object> cfg) {
+        try {
+            List<Map<String, Object>> sample = etlStreamEngine.readKafkaInputPreview(cfg, 1);
+            if (!sample.isEmpty()) {
+                List<EtlModels.FieldMeta> out = new ArrayList<>();
+                for (var entry : sample.get(0).entrySet()) {
+                    if ("_row_kind".equals(entry.getKey()) || "_kafka_offset".equals(entry.getKey())) continue;
                     String dt = entry.getValue() instanceof Number ? "DOUBLE" : "VARCHAR";
                     out.add(new EtlModels.FieldMeta(entry.getKey(), dt, stepId));
                 }

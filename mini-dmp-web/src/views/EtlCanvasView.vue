@@ -165,16 +165,42 @@
       </div>
 
       <div class="etl-tb-right">
+        <a-tag v-if="isStreamRunning" color="green" size="small" bordered>
+          流运行中 · Tick {{ streamStatus?.ticks ?? 0 }}
+        </a-tag>
         <a-select v-model="current.runConfig" size="small" style="width: 146px">
           <a-option value="LOCAL_STREAM">流式行引擎 (Stream)</a-option>
           <a-option value="DUCKDB_ELT">DuckDB 下推 (ELT)</a-option>
           <a-option value="CLUSTER_DISTRIBUTED">集群分发 (Cluster)</a-option>
         </a-select>
         <a-button size="small" @click="inspectCompiledSql">下推 SQL</a-button>
-        <a-tooltip :content="`流控: ${current.maxRowsPerSec > 0 ? current.maxRowsPerSec + '行/s' : '不限'} · 熔断≤${current.maxErrorRecords}行/${current.maxErrorPct}%`">
+        <a-tooltip :content="`流控: ${current.maxRowsPerSec > 0 ? current.maxRowsPerSec + '行/s' : '不限'} · 熔断≤${current.maxErrorRecords}行/${current.maxErrorPct}% · 攒批${current.flushIntervalMs}ms · 队列${current.channelCapacity}`">
           <a-button size="small" @click="settingsModal = true">流控/熔断</a-button>
         </a-tooltip>
         <a-button size="small" type="outline" :loading="saving" @click="saveCurrent">保存</a-button>
+        <template v-if="hasStreamingInput || isStreamRunning">
+          <a-button
+            v-if="!isStreamRunning"
+            size="small"
+            status="success"
+            type="primary"
+            :loading="streamStarting"
+            @click="startStreamJob"
+          >
+            <template #icon><icon-play-arrow /></template>
+            启动长驻流
+          </a-button>
+          <a-button
+            v-else
+            size="small"
+            status="danger"
+            type="primary"
+            :loading="streamStopping"
+            @click="stopStreamJob"
+          >
+            停止流作业
+          </a-button>
+        </template>
         <a-button type="primary" size="small" :loading="running" @click="runCurrent">
           <template #icon><icon-play-arrow /></template>
           试运行
@@ -391,6 +417,9 @@
             <a-space size="small">
               <a-radio-group v-model="bottomTab" type="button" size="mini" @change="() => { if (bottomMode === 'collapsed') bottomMode = 'normal'; }">
                 <a-radio value="metrics">Step Metrics（{{ stepMetrics.length }}）</a-radio>
+                <a-radio value="stream">
+                  流批监控 / 背压{{ isStreamRunning ? ' · 运行中' : checkpoints.length ? ` (${checkpoints.length})` : '' }}
+                </a-radio>
                 <a-radio value="preview">
                   单步预览{{ previewData ? ` · ${previewData.stepName} (${previewData.totalPreviewed}行)` : '' }}
                 </a-radio>
@@ -401,6 +430,12 @@
               <a-tag v-if="replayRun" color="purple" size="small" closable @close="replayRun = null">
                 回放 #{{ replayRun.id }} · {{ replayRun.engine_used || 'LOCAL_STREAM' }} · {{ replayRun.duration_ms }}ms
               </a-tag>
+              <template v-if="bottomTab === 'stream'">
+                <a-button size="mini" type="outline" @click="() => refreshStreamStatus(false)">刷新状态</a-button>
+                <a-popconfirm content="确认清空该转换的持久化 Checkpoint 位点？" @ok="resetCurrentCheckpoints">
+                  <a-button size="mini" status="warning" :disabled="!checkpoints.length">重置位点</a-button>
+                </a-popconfirm>
+              </template>
               <a-button
                 v-if="bottomTab === 'preview' && previewData?.rows?.length"
                 size="mini"
@@ -537,6 +572,110 @@
                   </a-table-column>
                 </template>
               </a-table>
+            </div>
+
+            <div v-else-if="bottomTab === 'stream'">
+              <div class="etl-stream-grid">
+                <div class="etl-stream-kpi">
+                  <div class="etl-stream-kpi-label">引擎模式 / 流状态</div>
+                  <div class="etl-stream-kpi-val">
+                    <a-tag :color="isStreamRunning ? 'green' : streamStatus?.status === 'STOPPED' ? 'orange' : 'arcoblue'" size="small">
+                      {{ streamStatus?.status || 'IDLE' }}
+                    </a-tag>
+                    <span style="font-size: 11px; color: var(--dmp-text-muted); margin-left: 6px">
+                      {{ activeTelemetry.engineMode }}
+                    </span>
+                  </div>
+                  <div class="etl-stream-kpi-sub">
+                    微批轮次 {{ activeTelemetry.ticks }} · 读 {{ activeTelemetry.totalReadRows }} / 写 {{ activeTelemetry.totalWrittenRows }}
+                  </div>
+                </div>
+                <div class="etl-stream-kpi">
+                  <div class="etl-stream-kpi-label">定时攒批 (Micro-Batch Flush)</div>
+                  <div class="etl-stream-kpi-val">
+                    {{ activeTelemetry.flushIntervalMs }} ms
+                    <span style="font-size: 11px; font-weight: 500; color: var(--dmp-text-secondary); margin-left: 6px">
+                      共 {{ activeTelemetry.flushCount }} 次
+                    </span>
+                  </div>
+                  <div class="etl-stream-kpi-sub">
+                    定时触发 {{ activeTelemetry.timeTriggeredFlushes }} 次 · 批满触发 {{ activeTelemetry.sizeTriggeredFlushes }} 次
+                  </div>
+                </div>
+                <div class="etl-stream-kpi">
+                  <div class="etl-stream-kpi-label">Changelog 语义 (+I / +U / -D)</div>
+                  <div class="etl-stream-kpi-val" style="display: flex; gap: 4px; align-items: center">
+                    <a-tag color="green" size="small">+I {{ activeTelemetry.changelogCounts.insert }}</a-tag>
+                    <a-tag color="arcoblue" size="small">+U {{ activeTelemetry.changelogCounts.update }}</a-tag>
+                    <a-tag color="red" size="small">-D {{ activeTelemetry.changelogCounts.delete }}</a-tag>
+                  </div>
+                  <div class="etl-stream-kpi-sub">
+                    最新位点：{{ activeTelemetry.lastCheckpointOffset || '暂无' }}
+                  </div>
+                </div>
+                <div class="etl-stream-kpi">
+                  <div class="etl-stream-kpi-label">BoundedChannel 背压与队列</div>
+                  <div class="etl-stream-kpi-val">
+                    背压 {{ activeTelemetry.backpressureEvents }} 次
+                    <span style="font-size: 11px; font-weight: 500; color: var(--dmp-text-secondary); margin-left: 6px">
+                      等待 {{ activeTelemetry.backpressureWaitMs }} ms
+                    </span>
+                  </div>
+                  <div class="etl-stream-kpi-sub">
+                    队列峰值 {{ activeTelemetry.peakChannelDepth }} / 容量 {{ activeTelemetry.channelCapacity }}
+                  </div>
+                </div>
+              </div>
+
+              <template v-if="activeChannels.length">
+                <div class="etl-stream-sec-title">有界队列 (BoundedChannel) 运行态</div>
+                <a-table
+                  :data="activeChannels"
+                  :pagination="false"
+                  size="mini"
+                  style="margin-bottom: 10px"
+                  :bordered="{ wrapper: true, cell: false }"
+                >
+                  <template #columns>
+                    <a-table-column title="通道" data-index="channel" />
+                    <a-table-column title="当前深度 / 容量" :width="125">
+                      <template #cell="{ record }">{{ record.currentDepth }} / {{ record.capacity }}</template>
+                    </a-table-column>
+                    <a-table-column title="峰值深度" data-index="peakDepth" :width="85" />
+                    <a-table-column title="入队 / 出队批次" :width="130">
+                      <template #cell="{ record }">{{ record.enqueuedBatches }} / {{ record.dequeuedBatches }}</template>
+                    </a-table-column>
+                    <a-table-column title="背压事件" data-index="backpressureEvents" :width="85" />
+                    <a-table-column title="背压阻塞(ms)" data-index="backpressureWaitMs" :width="105" />
+                  </template>
+                </a-table>
+              </template>
+
+              <div class="etl-stream-sec-title">持久化 Checkpoint 状态表（dmp_etl_checkpoint）</div>
+              <a-table
+                v-if="checkpoints.length"
+                :data="checkpoints"
+                :pagination="false"
+                size="mini"
+                :bordered="{ wrapper: true, cell: false }"
+              >
+                <template #columns>
+                  <a-table-column title="步骤 ID" data-index="stepId" :width="110" />
+                  <a-table-column title="源类型" data-index="sourceType" :width="120" />
+                  <a-table-column title="位点 Offset / SCN" data-index="checkpointOffset" :ellipsis="true" :tooltip="true" />
+                  <a-table-column title="累计批 / 行" :width="120">
+                    <template #cell="{ record }">{{ record.totalBatches }} / {{ record.totalRows }}</template>
+                  </a-table-column>
+                  <a-table-column title="Changelog (+I/+U/-D)" :width="150">
+                    <template #cell="{ record }">
+                      {{ record.changelogInserts ?? 0 }} / {{ record.changelogUpdates ?? 0 }} / {{ record.changelogDeletes ?? 0 }}
+                    </template>
+                  </a-table-column>
+                  <a-table-column title="背压" data-index="backpressureEvents" :width="70" />
+                  <a-table-column title="更新时间" data-index="updatedAt" :width="170" />
+                </template>
+              </a-table>
+              <a-empty v-else description="尚未产生 Checkpoint 位点；运行或启动含 CDC / Kafka 输入的转换后将自动持久化" />
             </div>
 
             <div v-else>
@@ -989,6 +1128,135 @@
           </a-form-item>
         </template>
 
+        <!-- 9b2. CDC 实时变更流输入 -->
+        <template v-else-if="selectedNode.type === 'CDC_INPUT'">
+          <a-alert type="info" style="margin-bottom: 12px">
+            以 Changelog (+I / +U / -D) 语义拉取数据库变更流，配合下游 TABLE_OUTPUT (UPSERT) 自动应用插入、更新与物理删除，并持久化位点到 Checkpoint 表。
+          </a-alert>
+          <a-row :gutter="12">
+            <a-col :span="12">
+              <a-form-item label="CDC 采集模式" required>
+                <a-select v-model="selectedNode.cfg.sourceType">
+                  <a-option value="ORACLE_SIMULATOR">内置模拟流 (ORACLE_SIMULATOR · 零依赖)</a-option>
+                  <a-option value="MYSQL_BINLOG">MySQL Binlog</a-option>
+                  <a-option value="PG_LOGICAL">PostgreSQL Logical Replication</a-option>
+                  <a-option value="ORACLE_LOGMINER">Oracle LogMiner</a-option>
+                  <a-option value="ORACLE_SCN">Oracle SCN 增量轮询</a-option>
+                  <a-option value="JDBC_POLLING">通用 JDBC 增量轮询</a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="关联 CDC 流编码（可选，复用已建 CDC 配置）">
+                <a-select v-model="selectedNode.cfg.streamCode" allow-clear allow-create allow-search placeholder="留空则使用下方直连参数">
+                  <a-option v-for="s in cdcStreams" :key="s.stream_code" :value="s.stream_code">
+                    {{ s.stream_name || s.stream_code }} ({{ s.stream_code }})
+                  </a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-row :gutter="12">
+            <a-col :span="8">
+              <a-form-item label="源数据源">
+                <a-select v-model="selectedNode.cfg.sourceDsCode" allow-clear>
+                  <a-option v-for="ds in datasources" :key="ds.code" :value="ds.code">
+                    {{ ds.name }} ({{ ds.code }})
+                  </a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="源 Schema">
+                <a-input v-model="selectedNode.cfg.sourceSchema" placeholder="如 public / scott" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="源表名">
+                <a-input v-model="selectedNode.cfg.sourceTable" placeholder="如 orders" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-row :gutter="12">
+            <a-col :span="8">
+              <a-form-item label="主键列（用于 -D 删除定位）">
+                <a-input v-model="selectedNode.cfg.primaryKeyCol" placeholder="如 order_id" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="单次最大拉取批次数">
+                <a-input-number v-model="selectedNode.cfg.maxPollBatches" :min="1" :max="100" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="写库成功后提交位点">
+                <a-switch v-model="selectedNode.cfg.commitOffset" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+        </template>
+
+        <!-- 9b3. Kafka 实时消息流输入 -->
+        <template v-else-if="selectedNode.type === 'KAFKA_INPUT'">
+          <a-alert type="info" style="margin-bottom: 12px">
+            支持内置零依赖模拟器（SIMULATOR）与真实 Kafka 集群（KAFKA），自动解析消息体中的 op / _op 字段为 Changelog (+I/+U/-D) 并续传位点。
+          </a-alert>
+          <a-row :gutter="12">
+            <a-col :span="10">
+              <a-form-item label="接入模式" required>
+                <a-select v-model="selectedNode.cfg.sourceMode">
+                  <a-option value="SIMULATOR">内置流模拟器 (SIMULATOR · 零依赖)</a-option>
+                  <a-option value="KAFKA">真实 Kafka 集群 (KAFKA)</a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="14">
+              <a-form-item label="Topic 名称" required>
+                <a-input v-model="selectedNode.cfg.topic" placeholder="如 ods_trade_events" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-row v-if="selectedNode.cfg.sourceMode === 'KAFKA'" :gutter="12">
+            <a-col :span="12">
+              <a-form-item label="Kafka 数据源（可选）">
+                <a-select v-model="selectedNode.cfg.kafkaDsCode" allow-clear>
+                  <a-option v-for="ds in datasources" :key="ds.code" :value="ds.code">
+                    {{ ds.name }} ({{ ds.code }})
+                  </a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="Bootstrap Servers">
+                <a-input v-model="selectedNode.cfg.bootstrapServers" placeholder="如 localhost:9092" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-row :gutter="12">
+            <a-col :span="8">
+              <a-form-item label="Consumer Group">
+                <a-input v-model="selectedNode.cfg.groupId" placeholder="mini-dmp-etl-consumer" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="初始位点策略">
+                <a-select v-model="selectedNode.cfg.autoOffsetReset">
+                  <a-option value="earliest">earliest（从最早消费）</a-option>
+                  <a-option value="latest">latest（仅消费最新）</a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item v-if="selectedNode.cfg.sourceMode !== 'KAFKA'" label="模拟单批消息数">
+                <a-input-number v-model="selectedNode.cfg.simBatchSize" :min="1" :max="500" />
+              </a-form-item>
+              <a-form-item v-else label="单次最大拉取批次数">
+                <a-input-number v-model="selectedNode.cfg.maxPollBatches" :min="1" :max="100" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+        </template>
+
         <!-- 9c. JSON 解析展开 -->
         <template v-else-if="selectedNode.type === 'JSON_EXTRACT'">
           <a-form-item label="JSON 源字段（格式错误的行将自动走红色 ERROR 分流）" required>
@@ -1097,9 +1365,21 @@
   </a-modal>
 
   <!-- 流控与脏数据熔断设置弹窗 -->
-  <a-modal v-model:visible="settingsModal" title="转换流控与脏数据熔断设置（DataX 级保护）" @ok="saveCurrent">
+  <a-modal v-model:visible="settingsModal" title="流批一体流控、攒批与熔断设置" @ok="saveCurrent">
     <a-form :model="current" layout="vertical">
       <a-form-item label="批处理大小（Batch Size）"><a-input-number v-model="current.batchSize" :min="100" :max="20000" /></a-form-item>
+      <a-row :gutter="12">
+        <a-col :span="12">
+          <a-form-item label="定时攒批间隔（flushIntervalMs）">
+            <a-input-number v-model="current.flushIntervalMs" :min="100" :max="60000" :step="200" />
+          </a-form-item>
+        </a-col>
+        <a-col :span="12">
+          <a-form-item label="有界队列容量（BoundedChannel）">
+            <a-input-number v-model="current.channelCapacity" :min="1" :max="256" :step="2" />
+          </a-form-item>
+        </a-col>
+      </a-row>
       <a-form-item label="限速（行/秒，0=不限）"><a-input-number v-model="current.maxRowsPerSec" :min="0" :step="5000" /></a-form-item>
       <a-form-item label="脏数据最大允许行数（超过自动熔断，0=不限）"><a-input-number v-model="current.maxErrorRecords" :min="0" :step="100" /></a-form-item>
       <a-form-item label="脏数据最大允许比例（%，超过自动熔断，0=不限）"><a-input-number v-model="current.maxErrorPct" :min="0" :max="100" :step="1" /></a-form-item>
@@ -1231,6 +1511,8 @@ const stepGroups = [
     title: '输入 (Input)',
     items: [
       { type: 'TABLE_INPUT', label: '表输入', short: '入', color: '#0fc6c2', desc: '流式游标读源表/SQL' },
+      { type: 'CDC_INPUT', label: 'CDC 实时流', short: '流', color: '#00b96b', desc: 'Binlog/LogMiner Changelog 流' },
+      { type: 'KAFKA_INPUT', label: 'Kafka 流输入', short: 'K', color: '#722ed1', desc: 'Kafka / 模拟事件流消费' },
       { type: 'FILE_INPUT', label: '文件输入', short: '文', color: '#14c9c9', desc: '读 CSV / Parquet 文件' },
       { type: 'HTTP_INPUT', label: 'HTTP 输入', short: '网', color: '#009a9a', desc: '拉取 REST API / mock://' },
     ],
@@ -1292,7 +1574,7 @@ const saving = ref(false);
 const running = ref(false);
 const previewLoading = ref(false);
 const bottomMode = ref<'collapsed' | 'normal' | 'maximized'>('collapsed');
-const bottomTab = ref<'metrics' | 'preview' | 'errors' | 'history' | 'tests'>('metrics');
+const bottomTab = ref<'metrics' | 'stream' | 'preview' | 'errors' | 'history' | 'tests'>('metrics');
 const stepDrawerVisible = ref(false);
 const newModalVisible = ref(false);
 const settingsModal = ref(false);
@@ -1319,11 +1601,66 @@ const current = reactive({
   description: '',
   runConfig: 'LOCAL_STREAM',
   batchSize: 2000,
+  flushIntervalMs: 1000,
+  channelCapacity: 8,
   maxRowsPerSec: 0,
   maxErrorRecords: 1000,
   maxErrorPct: 10,
   nodes: [] as any[],
   edges: [] as Array<{ from: string; to: string; hopType: string }>,
+});
+
+const cdcStreams = ref<any[]>([]);
+const streamStatus = ref<any | null>(null);
+const lastRuntimeStats = ref<any | null>(null);
+const checkpoints = ref<any[]>([]);
+const streamStarting = ref(false);
+const streamStopping = ref(false);
+let streamPollTimer: number | null = null;
+
+const hasStreamingInput = computed(() =>
+  current.nodes.some((n) => n.type === 'CDC_INPUT' || n.type === 'KAFKA_INPUT')
+);
+const isStreamRunning = computed(() => streamStatus.value?.status === 'RUNNING');
+const activeChannels = computed<any[]>(() => {
+  const rs = lastRuntimeStats.value;
+  return Array.isArray(rs?.channels) ? rs.channels : [];
+});
+const activeTelemetry = computed(() => {
+  const st = streamStatus.value;
+  const rs = lastRuntimeStats.value;
+  const fromStream = st && (st.status === 'RUNNING' || (st.ticks && st.ticks > 0));
+  const chs = activeChannels.value;
+  const totalBp = fromStream
+    ? st.backpressureEvents ?? 0
+    : chs.reduce((acc, c) => acc + (Number(c.backpressureEvents) || 0), 0);
+  const totalBpWait = fromStream
+    ? st.backpressureWaitMs ?? 0
+    : chs.reduce((acc, c) => acc + (Number(c.backpressureWaitMs) || 0), 0);
+  const peakDepth = fromStream
+    ? st.peakChannelDepth ?? 0
+    : chs.reduce((acc, c) => Math.max(acc, Number(c.peakDepth) || 0), 0);
+  const cl = (fromStream ? st.changelogCounts : rs?.changelogCounts) || { insert: 0, update: 0, delete: 0 };
+  return {
+    engineMode: rs?.engineMode || 'UNIFIED_STREAM_BATCH',
+    ticks: st?.ticks ?? 0,
+    totalReadRows: st?.totalReadRows ?? 0,
+    totalWrittenRows: st?.totalWrittenRows ?? 0,
+    flushIntervalMs: (fromStream ? st.flushIntervalMs : rs?.flushIntervalMs) ?? current.flushIntervalMs,
+    channelCapacity: (fromStream ? st.channelCapacity : rs?.channelCapacity) ?? current.channelCapacity,
+    flushCount: (fromStream ? st.flushCount : rs?.flushCount) ?? 0,
+    timeTriggeredFlushes: (fromStream ? st.timeTriggeredFlushes : rs?.timeTriggeredFlushes) ?? 0,
+    sizeTriggeredFlushes: rs?.sizeTriggeredFlushes ?? 0,
+    backpressureEvents: totalBp,
+    backpressureWaitMs: totalBpWait,
+    peakChannelDepth: peakDepth,
+    lastCheckpointOffset: (fromStream ? st.lastCheckpointOffset : rs?.lastCheckpointOffset) || checkpoints.value[0]?.checkpointOffset || '',
+    changelogCounts: {
+      insert: cl.insert ?? 0,
+      update: cl.update ?? 0,
+      delete: cl.delete ?? 0,
+    },
+  };
 });
 
 const selectedNodeId = ref<string | null>(null);
@@ -1434,6 +1771,8 @@ function stepStatusClass(id: string) {
 
 function stepSummary(n: any) {
   if (n.type === 'TABLE_INPUT') return n.cfg?.tableName || '自定义 SQL';
+  if (n.type === 'CDC_INPUT') return `${n.cfg?.sourceType || 'ORACLE_SIMULATOR'} · ${n.cfg?.streamCode || n.cfg?.sourceTable || '默认流'}`;
+  if (n.type === 'KAFKA_INPUT') return `${n.cfg?.sourceMode || 'SIMULATOR'} · ${n.cfg?.topic || '未填 Topic'}`;
   if (n.type === 'FILE_INPUT' || n.type === 'FILE_OUTPUT') return `${n.cfg?.format || 'CSV'} · ${n.cfg?.filePath || '未填路径'}`;
   if (n.type === 'HTTP_INPUT') return `${n.cfg?.method || 'GET'} ${n.cfg?.url || '未填 URL'}`;
   if (n.type === 'STREAM_LOOKUP') return `关联 ${n.cfg?.lookupTable || '未选维表'}`;
@@ -1522,6 +1861,10 @@ function addStepAt(type: string, stageX: number, stageY: number, connectFromId?:
   const cfg: Record<string, any> =
     type === 'TABLE_INPUT'
       ? { datasourceCode: 'ds_local_duckdb', tableName: '', whereClause: '', customSql: '' }
+      : type === 'CDC_INPUT'
+      ? { sourceType: 'ORACLE_SIMULATOR', streamCode: '', sourceDsCode: '', sourceSchema: '', sourceTable: '', primaryKeyCol: 'order_id', maxPollBatches: 1, commitOffset: true }
+      : type === 'KAFKA_INPUT'
+      ? { sourceMode: 'SIMULATOR', kafkaDsCode: '', bootstrapServers: '', topic: 'ods_trade_events', groupId: 'mini-dmp-etl-consumer', autoOffsetReset: 'earliest', simBatchSize: 5, maxPollBatches: 1 }
       : type === 'FILE_INPUT'
       ? { format: 'CSV', filePath: '' }
       : type === 'HTTP_INPUT'
@@ -1558,7 +1901,7 @@ function addStepAt(type: string, stageX: number, stageY: number, connectFromId?:
     y: Math.max(20, Math.round(stageY)),
     cfg,
   });
-  if (connectFromId && type !== 'TABLE_INPUT' && type !== 'FILE_INPUT' && type !== 'HTTP_INPUT') {
+  if (connectFromId && type !== 'TABLE_INPUT' && type !== 'CDC_INPUT' && type !== 'KAFKA_INPUT' && type !== 'FILE_INPUT' && type !== 'HTTP_INPUT') {
     const hopType = type === 'ERROR_OUTPUT' ? 'ERROR' : 'MAIN';
     current.edges.push({ from: connectFromId, to: id, hopType });
     refreshSchema();
@@ -1825,14 +2168,16 @@ function addAggRow() {
 async function loadList() {
   listLoading.value = true;
   try {
-    const [tr, ds, mdi] = await Promise.all([
+    const [tr, ds, mdi, cdc] = await Promise.all([
       dmpApi.listEtlTransforms(),
       dmpApi.listDatasources(),
       dmpApi.listEtlMdiJobs(),
+      dmpApi.listCdcStreams().catch(() => ({ items: [] })),
     ]);
     transforms.value = tr.items || [];
     datasources.value = ds.items || [];
     mdiJobs.value = mdi.items || [];
+    cdcStreams.value = cdc.items || [];
   } catch (e: any) {
     Message.error(e.message);
   } finally {
@@ -1929,11 +2274,14 @@ async function createTransform() {
 function enterCanvas(code: string) {
   const row = transforms.value.find((t) => t.transform_code === code);
   if (!row) return;
+  stopStreamPolling();
   current.transformCode = row.transform_code;
   current.transformName = row.transform_name;
   current.description = row.description || '';
   current.runConfig = row.run_config || 'LOCAL_STREAM';
   current.batchSize = row.batch_size || 2000;
+  current.flushIntervalMs = row.flush_interval_ms ?? 1000;
+  current.channelCapacity = row.channel_capacity ?? 8;
   current.maxRowsPerSec = row.max_rows_per_sec || 0;
   current.maxErrorRecords = row.max_error_records ?? 1000;
   current.maxErrorPct = row.max_error_pct ?? 10;
@@ -1945,15 +2293,20 @@ function enterCanvas(code: string) {
   errorSamples.value = [];
   replayRun.value = null;
   previewData.value = null;
+  lastRuntimeStats.value = null;
+  streamStatus.value = null;
+  checkpoints.value = [];
   zoom.value = 1;
   viewMode.value = 'canvas';
   lastTestResult.value = null;
   refreshSchema();
   loadRunLogs();
   loadUnitTests();
+  refreshStreamStatus();
 }
 
 function exitCanvas() {
+  stopStreamPolling();
   viewMode.value = 'list';
   loadList();
 }
@@ -2120,6 +2473,8 @@ async function saveCurrent() {
       description: current.description,
       runConfig: current.runConfig,
       batchSize: current.batchSize,
+      flushIntervalMs: current.flushIntervalMs,
+      channelCapacity: current.channelCapacity,
       maxRowsPerSec: current.maxRowsPerSec,
       maxErrorRecords: current.maxErrorRecords,
       maxErrorPct: current.maxErrorPct,
@@ -2134,17 +2489,102 @@ async function saveCurrent() {
   }
 }
 
+function stopStreamPolling() {
+  if (streamPollTimer !== null) {
+    window.clearInterval(streamPollTimer);
+    streamPollTimer = null;
+  }
+}
+
+function startStreamPolling() {
+  stopStreamPolling();
+  streamPollTimer = window.setInterval(() => {
+    refreshStreamStatus(true);
+  }, 1500);
+}
+
+async function refreshStreamStatus(silent = false) {
+  if (!current.transformCode) return;
+  try {
+    const st = await dmpApi.getEtlStreamStatus(current.transformCode);
+    streamStatus.value = st;
+    if (Array.isArray(st?.checkpoints)) {
+      checkpoints.value = st.checkpoints;
+    }
+    if (st?.status === 'RUNNING') {
+      if (Array.isArray(st.stepMetrics) && st.stepMetrics.length) {
+        stepMetrics.value = st.stepMetrics;
+      }
+      if (streamPollTimer === null) {
+        startStreamPolling();
+      }
+    } else {
+      stopStreamPolling();
+    }
+  } catch (e: any) {
+    if (!silent) Message.error(e.message);
+  }
+}
+
+async function startStreamJob() {
+  streamStarting.value = true;
+  try {
+    await saveCurrent();
+    const st = await dmpApi.startEtlStream(current.transformCode, {
+      flushIntervalMs: current.flushIntervalMs,
+      channelCapacity: current.channelCapacity,
+    });
+    streamStatus.value = st;
+    if (Array.isArray(st?.checkpoints)) checkpoints.value = st.checkpoints;
+    bottomTab.value = 'stream';
+    if (bottomMode.value === 'collapsed') bottomMode.value = 'normal';
+    startStreamPolling();
+    Message.success(`长驻流作业已启动（攒批 ${current.flushIntervalMs}ms · 队列 ${current.channelCapacity}）`);
+  } catch (e: any) {
+    Message.error(`启动长驻流失败：${e.message}`);
+  } finally {
+    streamStarting.value = false;
+  }
+}
+
+async function stopStreamJob() {
+  streamStopping.value = true;
+  try {
+    const st = await dmpApi.stopEtlStream(current.transformCode);
+    streamStatus.value = st;
+    if (Array.isArray(st?.checkpoints)) checkpoints.value = st.checkpoints;
+    stopStreamPolling();
+    Message.success('长驻流作业已停止');
+  } catch (e: any) {
+    Message.error(`停止流作业失败：${e.message}`);
+  } finally {
+    streamStopping.value = false;
+  }
+}
+
+async function resetCurrentCheckpoints() {
+  if (!current.transformCode) return;
+  try {
+    const res = await dmpApi.resetEtlCheckpoint(current.transformCode);
+    Message.success(`已重置 ${res.deletedCheckpoints ?? 0} 条 Checkpoint 位点`);
+    await refreshStreamStatus(true);
+  } catch (e: any) {
+    Message.error(`重置位点失败：${e.message}`);
+  }
+}
+
 async function runCurrent() {
   running.value = true;
   replayRun.value = null;
-  bottomTab.value = 'metrics';
+  bottomTab.value = hasStreamingInput.value ? 'stream' : 'metrics';
   if (bottomMode.value === 'collapsed') bottomMode.value = 'normal';
   try {
     await saveCurrent();
     const res = await dmpApi.runEtlTransform(current.transformCode);
     stepMetrics.value = res.stepMetrics || [];
     errorSamples.value = res.errorSamples || [];
-    await loadRunLogs();
+    lastRuntimeStats.value = res.runtimeStats || null;
+    await Promise.all([loadRunLogs(), refreshStreamStatus(true)]);
     if (res.status === 'SUCCESS') {
       Message.success(`[${res.engineUsed || current.runConfig}] 转换完成：读 ${res.totalReadRows} 行，写 ${res.totalWrittenRows} 行，错 ${res.totalErrorRows} 行 (${res.durationMs}ms)`);
     } else {
@@ -2191,6 +2631,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  stopStreamPolling();
   window.removeEventListener('mousemove', onMouseMove);
   window.removeEventListener('mouseup', onMouseUp);
   window.removeEventListener('keydown', onKeyDown);
@@ -2632,5 +3073,41 @@ onUnmounted(() => {
   max-height: 420px;
   overflow: auto;
   white-space: pre-wrap;
+}
+.etl-stream-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.etl-stream-kpi {
+  padding: 8px 10px;
+  border: 1px solid var(--dmp-border);
+  border-radius: 8px;
+  background: var(--dmp-surface-subtle);
+}
+.etl-stream-kpi-label {
+  font-size: 11px;
+  color: var(--dmp-text-muted);
+  margin-bottom: 4px;
+}
+.etl-stream-kpi-val {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--dmp-text);
+}
+.etl-stream-kpi-sub {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--dmp-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.etl-stream-sec-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dmp-text-secondary);
+  margin: 6px 0 6px;
 }
 </style>

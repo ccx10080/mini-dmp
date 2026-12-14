@@ -597,6 +597,85 @@ public class CdcEngineService {
         };
     }
 
+    /**
+     * 供流批一体引擎（EtlStreamEngine）的 CDC_INPUT 算子复用底层 CDC 协议栈拉取原始变更事件（不直接落盘目标表），
+     * 以便变更事件进入统一 DAG 管道执行过滤、清洗、维表关联与 RowKind-aware 写入。
+     */
+    public LogPollBatch pollRawEventsForEtl(Map<String, Object> cdcCfg, String overrideOffset) {
+        Map<String, Object> stream = new LinkedHashMap<>();
+        String streamCode = str(cdcCfg.get("streamCode"));
+        if (!streamCode.isBlank()) {
+            List<Map<String, Object>> found = metaJdbc.queryForList(
+                    "SELECT * FROM dmp_cdc_stream WHERE stream_code = ?", streamCode);
+            if (!found.isEmpty()) {
+                stream.putAll(found.get(0));
+            }
+        }
+        stream.putIfAbsent("stream_code", streamCode.isBlank() ? "etl_cdc_inline" : streamCode);
+        if (cdcCfg.containsKey("sourceType")) stream.put("source_type", str(cdcCfg.get("sourceType")).toUpperCase());
+        else stream.putIfAbsent("source_type", "ORACLE_SIMULATOR");
+        if (cdcCfg.containsKey("sourceDsCode")) stream.put("source_ds_code", str(cdcCfg.get("sourceDsCode")));
+        else stream.putIfAbsent("source_ds_code", "ds_local_duckdb");
+        if (cdcCfg.containsKey("sourceSchema")) stream.put("source_schema", str(cdcCfg.get("sourceSchema")));
+        else stream.putIfAbsent("source_schema", "public");
+        if (cdcCfg.containsKey("sourceTable")) stream.put("source_table", str(cdcCfg.get("sourceTable")));
+        else stream.putIfAbsent("source_table", "t_order_main");
+        if (cdcCfg.containsKey("primaryKeyCol")) stream.put("primary_key_col", str(cdcCfg.get("primaryKeyCol")));
+        else stream.putIfAbsent("primary_key_col", "order_id");
+        if (cdcCfg.containsKey("slotName")) stream.put("slot_name", str(cdcCfg.get("slotName")));
+        if (cdcCfg.containsKey("publicationName")) stream.put("publication_name", str(cdcCfg.get("publicationName")));
+        if (cdcCfg.containsKey("pluginName")) stream.put("plugin_name", str(cdcCfg.get("pluginName")));
+        if (cdcCfg.containsKey("serverId")) stream.put("server_id", cdcCfg.get("serverId"));
+
+        String effectiveOffset = (overrideOffset != null && !overrideOffset.isBlank())
+                ? overrideOffset
+                : (cdcCfg.get("lastOffset") != null && !str(cdcCfg.get("lastOffset")).isBlank()
+                        ? str(cdcCfg.get("lastOffset"))
+                        : str(stream.getOrDefault("last_offset", "0")));
+
+        String sourceType = str(stream.get("source_type")).toUpperCase();
+        if ("PG_LOGICAL".equals(sourceType) && customLogAdapter == null) {
+            DatasourceConfig cfg = datasourceService.loadDecryptedConfig(str(stream.get("source_ds_code")));
+            try {
+                String startLsn = effectiveOffset;
+                String schema = str(stream.get("source_schema"));
+                String table = str(stream.get("source_table"));
+                String pkCol = str(stream.get("primary_key_col"));
+                String slotName = str(stream.get("slot_name"));
+                String pubName = str(stream.get("publication_name"));
+                String pluginName = str(stream.getOrDefault("plugin_name", "pgoutput"));
+                if (startLsn == null || startLsn.isBlank() || "0".equals(startLsn)) {
+                    try (Connection conn = openJdbc(cfg)) {
+                        startLsn = pgLogicalClient.ensureSlotAndAnchorLsn(conn, schema, table, slotName, pubName, pluginName);
+                    }
+                }
+                PgPollResult res = pgLogicalClient.pollLogicalWal(
+                        cfg, schema, table, pkCol, slotName, pubName, pluginName, startLsn, 500, 1500, null);
+                return new LogPollBatch(res.events(), res.nextLsn(), false);
+            } catch (Exception e) {
+                throw new IllegalStateException("PostgreSQL 逻辑复制(ETL 模式)捕获失败: " + e.getMessage(), e);
+            }
+        }
+        return fetchIncrementalBatch(stream, effectiveOffset, "");
+    }
+
+    /**
+     * 供流批一体引擎在下游 Sink 提交成功后回写已绑定的 CDC 通道位点与统计。
+     */
+    public void commitExternalOffset(String streamCode, String newOffset, long ins, long upd, long del) {
+        if (streamCode == null || streamCode.isBlank() || newOffset == null || newOffset.isBlank()) return;
+        try {
+            metaJdbc.update(
+                    "UPDATE dmp_cdc_stream SET last_offset=?, total_inserts=total_inserts+?, total_updates=total_updates+?, " +
+                    "total_deletes=total_deletes+?, last_message=?, updated_at=CURRENT_TIMESTAMP WHERE stream_code=?",
+                    newOffset, ins, upd, del,
+                    truncate("流批一体 ETL 提交位点 " + newOffset + " (I:" + ins + " U:" + upd + " D:" + del + ")", 500),
+                    streamCode);
+        } catch (Exception e) {
+            log.warn("Commit external CDC offset failed for {}: {}", streamCode, e.getMessage());
+        }
+    }
+
     private LogPollBatch fetchIncrementalBatch(Map<String, Object> stream, String lastOffset, String resolvedTarget) {
         if (customLogAdapter != null) {
             try {
