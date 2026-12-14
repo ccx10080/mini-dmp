@@ -22,10 +22,18 @@
             <a-tag size="small" color="green" bordered>预聚合 {{ preAggModelCount }}/{{ models.length }}</a-tag>
           </a-space>
         </a-space>
-        <a-button type="primary" size="small" @click="openBuilder(null)">
-          <template #icon><icon-plus /></template>
-          新建数据模型
-        </a-button>
+        <a-space wrap size="small">
+          <a-button size="small" @click="openConformedDrawer">
+            一致性维度注册 ({{ conformedDims.length }})
+          </a-button>
+          <a-button size="small" type="outline" @click="openDrillAcrossDrawer">
+            跨模型联合查询 (Drill-Across)
+          </a-button>
+          <a-button type="primary" size="small" @click="openBuilder(null)">
+            <template #icon><icon-plus /></template>
+            新建数据模型
+          </a-button>
+        </a-space>
       </div>
 
       <a-table
@@ -658,7 +666,31 @@
               </template>
             </a-table-column>
 
-            <a-table-column title="分组目录" :width="150">
+            <a-table-column title="一致性维度映射" :width="185">
+              <template #cell="{ record }">
+                <a-select
+                  v-model="record.conformedCode"
+                  size="small"
+                  allow-clear
+                  allow-search
+                  placeholder="未绑定全局维度"
+                >
+                  <a-option
+                    v-for="cd in conformedDims"
+                    :key="cd.conformed_code"
+                    :value="cd.conformed_code"
+                    :label="`${cd.conformed_name} (${cd.conformed_code})`"
+                  >
+                    <span>{{ cd.conformed_name }}</span>
+                    <span style="font-size: 11px; color: var(--dmp-text-secondary); margin-left: 6px">
+                      {{ cd.conformed_code }}
+                    </span>
+                  </a-option>
+                </a-select>
+              </template>
+            </a-table-column>
+
+            <a-table-column title="分组目录" :width="140">
               <template #cell="{ record }">
                 <a-select
                   v-model="record.folder"
@@ -1007,6 +1039,288 @@
         <div class="dmp-code-block" style="max-height: 460px; overflow: auto">{{ yamlContent }}</div>
       </a-spin>
     </a-modal>
+
+    <!-- ==================== 全局一致性维度注册抽屉 ==================== -->
+    <a-drawer
+      v-model:visible="conformedDrawerVisible"
+      title="全局一致性维度注册中心（Conformed Dimensions）"
+      :width="860"
+      :footer="false"
+    >
+      <a-alert type="info" style="margin-bottom: 12px">
+        在不同语义模型的「步骤 2：维度设计」中，将本地维度映射到同一个全局一致性维度后，即可在「跨模型联合查询」中按公共维度对多个事实模型的指标做 Kimball Drill-Across 对齐分析。
+      </a-alert>
+
+      <div class="preview-box" style="margin-top: 0; margin-bottom: 14px">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
+          <span style="font-size: 13px; font-weight: 600">
+            {{ conformedEditing ? `编辑一致性维度 · ${conformedForm.conformedCode}` : '注册新的一致性维度' }}
+          </span>
+          <a-button v-if="conformedEditing" size="mini" @click="resetConformedForm">切换为新建</a-button>
+        </div>
+        <a-form :model="conformedForm" layout="vertical" size="small">
+          <a-row :gutter="12">
+            <a-col :span="7">
+              <a-form-item label="一致性维度编码" required>
+                <a-input
+                  v-model="conformedForm.conformedCode"
+                  :disabled="conformedEditing"
+                  placeholder="如 cd_product"
+                />
+              </a-form-item>
+            </a-col>
+            <a-col :span="7">
+              <a-form-item label="中文名称" required>
+                <a-input v-model="conformedForm.conformedName" placeholder="如 商品" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="5">
+              <a-form-item label="数据类型">
+                <a-select v-model="conformedForm.dataType">
+                  <a-option value="STRING">STRING</a-option>
+                  <a-option value="DATE">DATE</a-option>
+                  <a-option value="NUMBER">NUMBER</a-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+            <a-col :span="5">
+              <a-form-item label="所属业务域">
+                <a-input v-model="conformedForm.domainCode" placeholder="global" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-row :gutter="12">
+            <a-col :span="7">
+              <a-form-item label="标准维表（可选）">
+                <a-input v-model="conformedForm.standardTable" placeholder="如 dim.dim_product" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="5">
+              <a-form-item label="标准主键列">
+                <a-input v-model="conformedForm.standardKeyCol" placeholder="如 product_id" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="口径说明">
+                <a-input v-model="conformedForm.description" placeholder="跨主题共享的维度业务定义" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="4">
+              <a-form-item label="时间维度">
+                <a-switch v-model="conformedForm.isTimeDim" size="small" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <div style="display: flex; justify-content: flex-end; gap: 8px">
+            <a-button size="small" @click="resetConformedForm">重置</a-button>
+            <a-button size="small" type="primary" :loading="conformedSaving" @click="saveConformedDim">
+              {{ conformedEditing ? '保存修改' : '注册一致性维度' }}
+            </a-button>
+          </div>
+        </a-form>
+      </div>
+
+      <a-table
+        :data="conformedDims"
+        :pagination="false"
+        size="small"
+        :bordered="{ wrapper: true, cell: false }"
+      >
+        <template #columns>
+          <a-table-column title="一致性维度" :width="180">
+            <template #cell="{ record }">
+              <div style="font-weight: 600">{{ record.conformed_name }}</div>
+              <div style="font-size: 11.5px; color: var(--dmp-text-secondary)">
+                <code>{{ record.conformed_code }}</code>
+              </div>
+            </template>
+          </a-table-column>
+          <a-table-column title="类型" :width="105">
+            <template #cell="{ record }">
+              <a-space size="mini">
+                <a-tag size="small" bordered>{{ record.data_type || 'STRING' }}</a-tag>
+                <a-tag v-if="record.is_time_dim" size="small" color="arcoblue" bordered>时间</a-tag>
+              </a-space>
+            </template>
+          </a-table-column>
+          <a-table-column title="标准维表" :width="150">
+            <template #cell="{ record }">
+              <span v-if="record.standard_table" style="font-size: 12px; font-family: ui-monospace, monospace">
+                {{ record.standard_table }}<span v-if="record.standard_key_col">.{{ record.standard_key_col }}</span>
+              </span>
+              <span v-else style="color: var(--dmp-text-secondary); font-size: 12px">—</span>
+            </template>
+          </a-table-column>
+          <a-table-column title="已绑定模型维度">
+            <template #cell="{ record }">
+              <a-space v-if="record.bindings?.length" wrap size="mini">
+                <a-tag v-for="(b, bIdx) in record.bindings" :key="bIdx" size="small" color="green" bordered>
+                  {{ b.modelCode }}.{{ b.dimCode }}
+                </a-tag>
+              </a-space>
+              <span v-else style="color: var(--dmp-text-secondary); font-size: 12px">暂未绑定</span>
+            </template>
+          </a-table-column>
+          <a-table-column title="操作" :width="120">
+            <template #cell="{ record }">
+              <a-space size="mini">
+                <a-button size="mini" type="text" @click="editConformedDim(record)">编辑</a-button>
+                <a-popconfirm
+                  :content="`确认删除一致性维度 ${record.conformed_code}？已被模型绑定时将被拒绝。`"
+                  @ok="deleteConformedDim(record.conformed_code)"
+                >
+                  <a-button size="mini" status="danger" type="text">删除</a-button>
+                </a-popconfirm>
+              </a-space>
+            </template>
+          </a-table-column>
+        </template>
+      </a-table>
+    </a-drawer>
+
+    <!-- ==================== 跨模型 Drill-Across 联合查询抽屉 ==================== -->
+    <a-drawer
+      v-model:visible="drillAcrossDrawerVisible"
+      title="跨模型指标联合查询（Kimball Drill-Across）"
+      :width="920"
+      :footer="false"
+    >
+      <a-alert type="info" style="margin-bottom: 12px">
+        可跨多个语义模型任选已发布指标；系统自动计算各模型共享的「公共一致性维度交集」，分别编译各模型聚合子查询（CTE）并通过 <code>FULL OUTER JOIN + COALESCE</code> 对齐输出逻辑宽表，避免不同粒度事实表直接 Join 造成扇出。
+      </a-alert>
+
+      <a-form :model="drillForm" layout="vertical" size="small">
+        <a-row :gutter="12">
+          <a-col :span="14">
+            <a-form-item label="选择要联合查询的指标（支持跨模型多选）" required>
+              <a-select
+                v-model="drillForm.metricCodes"
+                multiple
+                allow-search
+                placeholder="选择 1 个或多个已发布指标"
+                @change="onDrillMetricsChange"
+              >
+                <a-option
+                  v-for="m in publishedMetricOptions"
+                  :key="m.metric_code"
+                  :value="m.metric_code"
+                  :label="`${m.metric_name} (${m.model_code})`"
+                >
+                  <span>{{ m.metric_name }}</span>
+                  <a-tag size="small" style="margin-left: 6px" bordered>{{ m.model_code }}</a-tag>
+                </a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="10">
+            <a-form-item label="公共一致性维度（自动求交集，留空则查总计）">
+              <a-select
+                v-model="drillForm.conformedDims"
+                multiple
+                allow-clear
+                :loading="commonDimsLoading"
+                placeholder="先选指标以自动发现公共维度"
+              >
+                <a-option
+                  v-for="cd in commonDimsState.commonDimensions"
+                  :key="cd.conformedCode"
+                  :value="cd.conformedCode"
+                  :label="`${cd.conformedName} (${cd.conformedCode})`"
+                >
+                  <span>{{ cd.conformedName }}</span>
+                  <span style="font-size: 11px; color: var(--dmp-text-secondary); margin-left: 6px">
+                    {{ cd.conformedCode }}
+                  </span>
+                </a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <div v-if="commonDimsState.models.length" style="margin-bottom: 10px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+          <span style="font-size: 12px; color: var(--dmp-text-secondary)">涉及模型：</span>
+          <a-tag v-for="m in commonDimsState.models" :key="m.modelCode" size="small" color="arcoblue" bordered>
+            {{ m.modelName }} ({{ m.metrics.join(', ') }})
+          </a-tag>
+          <a-tag v-if="commonDimsState.crossModel" size="small" color="purple" bordered>跨模型 Drill-Across</a-tag>
+          <span style="font-size: 12px; color: var(--dmp-text-secondary)">{{ commonDimsState.message }}</span>
+        </div>
+
+        <a-row :gutter="12">
+          <a-col :span="5">
+            <a-form-item label="开始日期（可选）">
+              <a-input v-model="drillForm.startDate" placeholder="YYYY-MM-DD" allow-clear />
+            </a-form-item>
+          </a-col>
+          <a-col :span="5">
+            <a-form-item label="结束日期（可选）">
+              <a-input v-model="drillForm.endDate" placeholder="YYYY-MM-DD" allow-clear />
+            </a-form-item>
+          </a-col>
+          <a-col :span="4">
+            <a-form-item label="时间粒度">
+              <a-select v-model="drillForm.timeGranularity" allow-clear placeholder="默认">
+                <a-option value="day">按日</a-option>
+                <a-option value="week">按周</a-option>
+                <a-option value="month">按月</a-option>
+                <a-option value="quarter">按季</a-option>
+                <a-option value="year">按年</a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="5">
+            <a-form-item label="公共维度过滤（可选）">
+              <a-select v-model="drillForm.filterDim" allow-clear placeholder="选择过滤维度">
+                <a-option v-for="cd in commonDimsState.commonDimensions" :key="cd.conformedCode" :value="cd.conformedCode">
+                  {{ cd.conformedName }}
+                </a-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :span="5">
+            <a-form-item label="过滤值">
+              <a-input v-model="drillForm.filterVal" placeholder="如 华东" allow-clear />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 12px">
+          <a-button size="small" :loading="drillLoading" @click="runDrillAcross(true)">预览编译 SQL</a-button>
+          <a-button size="small" type="primary" :loading="drillLoading" @click="runDrillAcross(false)">
+            执行跨模型联合查询
+          </a-button>
+        </div>
+      </a-form>
+
+      <a-alert v-if="drillResult.error" type="error" style="margin-bottom: 12px">
+        {{ drillResult.error }}
+      </a-alert>
+
+      <a-alert v-else-if="drillResult.ran" type="success" style="margin-bottom: 12px">
+        {{ drillResult.dryRun ? 'SQL 编译预览成功' : `查询成功 · 返回 ${drillResult.rows.length} 行 · 耗时 ${drillResult.durationMs} ms` }}
+        · 涉及模型：{{ drillResult.modelsInvolved.join(' ⋈ ') }}
+      </a-alert>
+
+      <div v-if="drillResult.compiledSql" style="margin-bottom: 14px">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px">
+          <span style="font-size: 12.5px; font-weight: 600">Drill-Across 编译 SQL（多 CTE + FULL OUTER JOIN）</span>
+          <a-button size="small" @click="copyText(drillResult.compiledSql, '已复制 Drill-Across SQL')">复制 SQL</a-button>
+        </div>
+        <div class="dmp-code-block" style="font-size: 12px; max-height: 240px; overflow: auto">
+          {{ drillResult.compiledSql }}
+        </div>
+      </div>
+
+      <a-table
+        v-if="drillResult.rows.length"
+        :data="drillResult.rows"
+        :columns="drillResultColumns"
+        :pagination="{ pageSize: 15 }"
+        size="small"
+        :bordered="{ wrapper: true, cell: false }"
+        :scroll="{ x: 'max-content' }"
+      />
+    </a-drawer>
   </div>
 </template>
 
@@ -1025,6 +1339,7 @@ interface ColInfo {
 interface DimFormItem {
   dimCode: string;
   dimName: string;
+  conformedCode: string;
   sqlExpr: string;
   dataType: string;
   folder: string;
@@ -1083,6 +1398,51 @@ const yamlModalVisible = ref(false);
 const yamlModelCode = ref('');
 const yamlContent = ref('');
 const yamlLoading = ref(false);
+
+// 全局一致性维度注册状态
+const conformedDims = ref<any[]>([]);
+const conformedDrawerVisible = ref(false);
+const conformedSaving = ref(false);
+const conformedEditing = ref(false);
+const conformedForm = reactive({
+  conformedCode: '',
+  conformedName: '',
+  dataType: 'STRING',
+  isTimeDim: false,
+  standardTable: '',
+  standardKeyCol: '',
+  domainCode: 'global',
+  description: '',
+});
+
+// 跨模型 Drill-Across 联合查询状态
+const drillAcrossDrawerVisible = ref(false);
+const drillLoading = ref(false);
+const commonDimsLoading = ref(false);
+const drillForm = reactive({
+  metricCodes: [] as string[],
+  conformedDims: [] as string[],
+  startDate: '',
+  endDate: '',
+  timeGranularity: '' as string | undefined,
+  filterDim: '' as string | undefined,
+  filterVal: '',
+});
+const commonDimsState = reactive({
+  models: [] as Array<{ modelCode: string; modelName: string; metrics: string[] }>,
+  crossModel: false,
+  commonDimensions: [] as Array<{ conformedCode: string; conformedName: string; dataType: string; isTimeDim: boolean }>,
+  message: '',
+});
+const drillResult = reactive({
+  ran: false,
+  dryRun: false,
+  error: '',
+  durationMs: 0,
+  modelsInvolved: [] as string[],
+  compiledSql: '',
+  rows: [] as any[],
+});
 
 const previewState = reactive({
   ran: false,
@@ -1333,6 +1693,14 @@ const previewColumns = computed(() =>
   previewState.rows.length ? Object.keys(previewState.rows[0]).map((k) => ({ title: k, dataIndex: k })) : []
 );
 
+const publishedMetricOptions = computed(() =>
+  allMetrics.value.filter((m) => !m.status || m.status === 'published')
+);
+
+const drillResultColumns = computed(() =>
+  drillResult.rows.length ? Object.keys(drillResult.rows[0]).map((k) => ({ title: k, dataIndex: k })) : []
+);
+
 function truncate(s: string, max: number) {
   return s && s.length > max ? s.slice(0, max - 1) + '…' : s;
 }
@@ -1426,21 +1794,173 @@ function parseJoinKeys(j: any) {
   if (!j.leftAlias) j.leftAlias = 't';
 }
 
+async function loadConformedDims() {
+  try {
+    const res = await dmpApi.listConformedDimensions();
+    conformedDims.value = res.items || [];
+  } catch {
+    conformedDims.value = [];
+  }
+}
+
 async function loadAll() {
   loading.value = true;
   try {
-    const [m, t, mt] = await Promise.all([
+    const [m, t, mt, cd] = await Promise.all([
       dmpApi.listDataModels(),
       dmpApi.listTables(),
       dmpApi.listAdminMetrics().catch(() => dmpApi.listMetrics()),
+      dmpApi.listConformedDimensions().catch(() => ({ items: [] })),
     ]);
     models.value = m.items || [];
     tableAssets.value = t.items || [];
     allMetrics.value = mt.items || [];
+    conformedDims.value = cd.items || [];
   } catch (e: any) {
     Message.error(e.message);
   } finally {
     loading.value = false;
+  }
+}
+
+function openConformedDrawer() {
+  resetConformedForm();
+  conformedDrawerVisible.value = true;
+  loadConformedDims();
+}
+
+function resetConformedForm() {
+  conformedEditing.value = false;
+  conformedForm.conformedCode = '';
+  conformedForm.conformedName = '';
+  conformedForm.dataType = 'STRING';
+  conformedForm.isTimeDim = false;
+  conformedForm.standardTable = '';
+  conformedForm.standardKeyCol = '';
+  conformedForm.domainCode = 'global';
+  conformedForm.description = '';
+}
+
+function editConformedDim(record: any) {
+  conformedEditing.value = true;
+  conformedForm.conformedCode = record.conformed_code || '';
+  conformedForm.conformedName = record.conformed_name || '';
+  conformedForm.dataType = record.data_type || 'STRING';
+  conformedForm.isTimeDim = Boolean(record.is_time_dim);
+  conformedForm.standardTable = record.standard_table || '';
+  conformedForm.standardKeyCol = record.standard_key_col || '';
+  conformedForm.domainCode = record.domain_code || 'global';
+  conformedForm.description = record.description || '';
+}
+
+async function saveConformedDim() {
+  if (!conformedForm.conformedCode.trim() || !conformedForm.conformedName.trim()) {
+    Message.warning('请填写一致性维度编码和中文名称');
+    return;
+  }
+  conformedSaving.value = true;
+  try {
+    await dmpApi.saveConformedDimension({
+      conformedCode: conformedForm.conformedCode.trim(),
+      conformedName: conformedForm.conformedName.trim(),
+      dataType: conformedForm.dataType,
+      isTimeDim: conformedForm.isTimeDim || conformedForm.dataType === 'DATE',
+      standardTable: conformedForm.standardTable.trim(),
+      standardKeyCol: conformedForm.standardKeyCol.trim(),
+      domainCode: conformedForm.domainCode.trim() || 'global',
+      description: conformedForm.description.trim(),
+    });
+    Message.success(conformedEditing.value ? '已更新一致性维度' : '已注册一致性维度');
+    resetConformedForm();
+    await loadConformedDims();
+  } catch (e: any) {
+    Message.error(e.message || '保存一致性维度失败');
+  } finally {
+    conformedSaving.value = false;
+  }
+}
+
+async function deleteConformedDim(code: string) {
+  try {
+    await dmpApi.deleteConformedDimension(code);
+    Message.success(`已删除一致性维度 ${code}`);
+    await loadConformedDims();
+  } catch (e: any) {
+    Message.error(e.message || '删除失败');
+  }
+}
+
+function openDrillAcrossDrawer() {
+  drillAcrossDrawerVisible.value = true;
+  if (!drillForm.metricCodes.length && publishedMetricOptions.value.length) {
+    drillForm.metricCodes = publishedMetricOptions.value.slice(0, 2).map((m) => m.metric_code);
+    onDrillMetricsChange();
+  }
+}
+
+async function onDrillMetricsChange() {
+  commonDimsState.models = [];
+  commonDimsState.crossModel = false;
+  commonDimsState.commonDimensions = [];
+  commonDimsState.message = '';
+  if (!drillForm.metricCodes.length) {
+    drillForm.conformedDims = [];
+    return;
+  }
+  commonDimsLoading.value = true;
+  try {
+    const res = await dmpApi.getCommonConformedDimensions(drillForm.metricCodes);
+    commonDimsState.models = res.models || [];
+    commonDimsState.crossModel = Boolean(res.crossModel);
+    commonDimsState.commonDimensions = res.commonDimensions || [];
+    commonDimsState.message = res.message || '';
+    const validCodes = new Set(commonDimsState.commonDimensions.map((d) => d.conformedCode));
+    drillForm.conformedDims = drillForm.conformedDims.filter((c) => validCodes.has(c));
+    if (!drillForm.conformedDims.length && commonDimsState.commonDimensions.length) {
+      const nonTime = commonDimsState.commonDimensions.find((d) => !d.isTimeDim);
+      drillForm.conformedDims = [nonTime ? nonTime.conformedCode : commonDimsState.commonDimensions[0].conformedCode];
+    }
+  } catch (e: any) {
+    Message.error(e.message || '查询公共一致性维度失败');
+  } finally {
+    commonDimsLoading.value = false;
+  }
+}
+
+async function runDrillAcross(dryRun: boolean) {
+  if (!drillForm.metricCodes.length) {
+    Message.warning('请至少选择一个指标');
+    return;
+  }
+  drillLoading.value = true;
+  drillResult.error = '';
+  drillResult.ran = false;
+  try {
+    const filters: Record<string, string> = {};
+    if (drillForm.filterDim && drillForm.filterVal.trim()) {
+      filters[drillForm.filterDim] = drillForm.filterVal.trim();
+    }
+    const res = await dmpApi.queryDrillAcross({
+      metricCodes: drillForm.metricCodes,
+      conformedDims: drillForm.conformedDims,
+      startDate: drillForm.startDate.trim() || undefined,
+      endDate: drillForm.endDate.trim() || undefined,
+      timeGranularity: drillForm.timeGranularity || undefined,
+      filters: Object.keys(filters).length ? filters : undefined,
+      limit: 500,
+      dryRun,
+    });
+    drillResult.ran = true;
+    drillResult.dryRun = dryRun;
+    drillResult.durationMs = res.meta?.durationMs || 0;
+    drillResult.modelsInvolved = res.meta?.modelsInvolved || [];
+    drillResult.compiledSql = res.meta?.compiledSql || '';
+    drillResult.rows = res.rows || [];
+  } catch (e: any) {
+    drillResult.error = e.message || '跨模型联合查询失败';
+    Message.error(drillResult.error);
+  } finally {
+    drillLoading.value = false;
   }
 }
 
@@ -1480,6 +2000,7 @@ async function openBuilder(record: any | null, asClone = false) {
     form.dimensions = (record.dimensions || []).map((d: any) => ({
       dimCode: d.dim_code,
       dimName: d.dim_name,
+      conformedCode: d.conformed_code || '',
       sqlExpr: d.sql_expr,
       dataType: d.data_type || 'STRING',
       folder: d.folder || '',
@@ -1558,6 +2079,7 @@ function addDim() {
   form.dimensions.push({
     dimCode: '',
     dimName: '',
+    conformedCode: '',
     sqlExpr: '',
     dataType: 'STRING',
     folder: '',
@@ -1590,6 +2112,7 @@ function confirmImportDims() {
     form.dimensions.push({
       dimCode: found.col,
       dimName: found.col,
+      conformedCode: '',
       sqlExpr: found.expr,
       dataType: found.inferredType,
       folder: found.inferredType === 'DATE' ? '时间维度' : '',
@@ -1747,6 +2270,7 @@ async function submitModel() {
         .map((d) => ({
           dimCode: d.dimCode.trim(),
           dimName: d.dimName.trim() || d.dimCode.trim(),
+          conformedCode: (d.conformedCode || '').trim(),
           sqlExpr: d.sqlExpr.trim(),
           dataType: d.dataType,
           folder: (d.folder || '').trim(),

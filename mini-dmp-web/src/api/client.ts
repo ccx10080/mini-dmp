@@ -637,6 +637,82 @@ export const dmpApi = {
         body: JSON.stringify(body),
       }
     ),
+  // 全局一致性维度注册 + 跨模型 Drill-Across 联合查询
+  listConformedDimensions: () =>
+    apiRequest<{ items: any[] }>('/api/v1/semantic/conformed-dimensions'),
+  saveConformedDimension: (body: {
+    conformedCode: string;
+    conformedName: string;
+    dataType?: string;
+    isTimeDim?: boolean;
+    standardTable?: string;
+    standardKeyCol?: string;
+    domainCode?: string;
+    description?: string;
+    owner?: string;
+  }) =>
+    apiRequest<any>('/api/v1/semantic/conformed-dimensions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteConformedDimension: (conformedCode: string) =>
+    apiRequest<{ deleted: string }>(
+      `/api/v1/semantic/conformed-dimensions/${encodeURIComponent(conformedCode)}`,
+      { method: 'DELETE' }
+    ),
+  getCommonConformedDimensions: (metricCodes: string[]) =>
+    apiRequest<{
+      models: Array<{ modelCode: string; modelName: string; metrics: string[] }>;
+      crossModel: boolean;
+      commonDimensions: Array<{
+        conformedCode: string;
+        conformedName: string;
+        dataType: string;
+        isTimeDim: boolean;
+        description?: string;
+        modelDimMappings: Record<string, string>;
+      }>;
+      message: string;
+    }>('/api/v1/semantic/drill-across/common-dimensions', {
+      method: 'POST',
+      body: JSON.stringify({ metricCodes }),
+    }),
+  queryDrillAcross: (
+    body: {
+      metricCodes: string[];
+      conformedDims?: string[];
+      startDate?: string;
+      endDate?: string;
+      dateRangePreset?: string;
+      timeGranularity?: string;
+      filters?: Record<string, string>;
+      orderBy?: string;
+      orderDir?: string;
+      limit?: number;
+      dryRun?: boolean;
+    },
+    headers?: Record<string, string>
+  ) =>
+    apiRequest<{
+      rows: any[];
+      meta: {
+        rowCount: number;
+        durationMs: number;
+        dryRun?: boolean;
+        crossModel: boolean;
+        modelsInvolved: string[];
+        conformedDims: string[];
+        metrics: string[];
+        compiledSql: string;
+        modelSqls: Record<string, string>;
+        hitPreAggs: Record<string, string>;
+        warnings?: string[];
+      };
+    }>('/api/v1/metrics/drill-across', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    }),
   // M6.3 数据应用持久化、短链分享与即席 SQL 历史
   listDataApps: () => apiRequest<{ items: any[] }>('/api/v1/apps'),
   saveDataApp: (body: any) => apiRequest<any>('/api/v1/apps', { method: 'POST', body: JSON.stringify(body) }),

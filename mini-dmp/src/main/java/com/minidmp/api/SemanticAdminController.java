@@ -1,5 +1,6 @@
 package com.minidmp.api;
 
+import com.minidmp.semantic.ConformedDimensionService;
 import com.minidmp.semantic.DataModelService;
 import com.minidmp.semantic.MetricGovernanceService;
 import com.minidmp.semantic.MetricLifecycleService;
@@ -9,6 +10,7 @@ import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -23,15 +25,18 @@ public class SemanticAdminController {
     private final MetricLifecycleService lifecycleService;
     private final MetricGovernanceService governanceService;
     private final DataModelService dataModelService;
+    private final ConformedDimensionService conformedDimensionService;
 
     public SemanticAdminController(SemanticYamlLoaderService yamlLoaderService,
                                    MetricLifecycleService lifecycleService,
                                    MetricGovernanceService governanceService,
-                                   DataModelService dataModelService) {
+                                   DataModelService dataModelService,
+                                   ConformedDimensionService conformedDimensionService) {
         this.yamlLoaderService = yamlLoaderService;
         this.lifecycleService = lifecycleService;
         this.governanceService = governanceService;
         this.dataModelService = dataModelService;
+        this.conformedDimensionService = conformedDimensionService;
     }
 
     @GetMapping("/models")
@@ -59,6 +64,35 @@ public class SemanticAdminController {
     @GetMapping("/models/{modelCode}/yaml")
     public Map<String, Object> exportModelYaml(@PathVariable String modelCode) {
         return ok(dataModelService.exportModelYaml(modelCode));
+    }
+
+    // =========================================================================
+    // 全局一致性维度注册中心与跨模型公共维度发现
+    // =========================================================================
+
+    @GetMapping("/conformed-dimensions")
+    public Map<String, Object> listConformedDimensions() {
+        return ok(Map.of("items", conformedDimensionService.listConformedDimensions()));
+    }
+
+    @PostMapping("/conformed-dimensions")
+    public Map<String, Object> saveConformedDimension(@RequestBody Map<String, Object> body,
+                                                      @RequestHeader(value = "X-User-Id", defaultValue = "data_team") String operator) {
+        return ok(conformedDimensionService.saveConformedDimension(body, operator));
+    }
+
+    @DeleteMapping("/conformed-dimensions/{conformedCode}")
+    public Map<String, Object> deleteConformedDimension(@PathVariable String conformedCode) {
+        return ok(conformedDimensionService.deleteConformedDimension(conformedCode));
+    }
+
+    @SuppressWarnings("unchecked")
+    @PostMapping("/drill-across/common-dimensions")
+    public Map<String, Object> getCommonConformedDimensions(@RequestBody Map<String, Object> body) {
+        List<String> metricCodes = body != null && body.get("metricCodes") instanceof List<?> l
+                ? l.stream().map(String::valueOf).toList()
+                : List.of();
+        return ok(conformedDimensionService.getCommonDimensionsForMetrics(metricCodes));
     }
 
     @PostMapping("/reload")

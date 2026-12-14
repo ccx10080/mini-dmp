@@ -4,8 +4,10 @@ import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
 import com.minidmp.config.HazelcastConfig;
 import com.minidmp.engine.DuckDbQueryEngine;
+import com.minidmp.semantic.ConformedDimensionService;
 import com.minidmp.semantic.SemanticSqlCompiler;
 import com.minidmp.semantic.model.CompiledQuery;
+import com.minidmp.semantic.model.DrillAcrossQueryRequest;
 import com.minidmp.semantic.model.MetricQueryRequest;
 import jakarta.annotation.PreDestroy;
 import jakarta.validation.Valid;
@@ -50,6 +52,7 @@ public class BiDataServiceController {
     private final SemanticSqlCompiler sqlCompiler;
     private final DuckDbQueryEngine duckDbQueryEngine;
     private final HazelcastInstance hazelcastInstance;
+    private final ConformedDimensionService conformedDimensionService;
     private final ExecutorService auditExecutor = new ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(4096),
@@ -64,11 +67,13 @@ public class BiDataServiceController {
     public BiDataServiceController(JdbcTemplate metaJdbc,
                                    SemanticSqlCompiler sqlCompiler,
                                    DuckDbQueryEngine duckDbQueryEngine,
-                                   HazelcastInstance hazelcastInstance) {
+                                   HazelcastInstance hazelcastInstance,
+                                   ConformedDimensionService conformedDimensionService) {
         this.metaJdbc = metaJdbc;
         this.sqlCompiler = sqlCompiler;
         this.duckDbQueryEngine = duckDbQueryEngine;
         this.hazelcastInstance = hazelcastInstance;
+        this.conformedDimensionService = conformedDimensionService;
     }
 
     @PreDestroy
@@ -91,7 +96,7 @@ public class BiDataServiceController {
             Map<String, Object> item = new LinkedHashMap<>(m);
             String modelCode = String.valueOf(m.get("model_code"));
             item.put("dimensions", metaJdbc.queryForList(
-                    "SELECT dim_code, dim_name, data_type, is_time_dim, hierarchy_cfg, granularities, folder, description " +
+                    "SELECT dim_code, dim_name, conformed_code, data_type, is_time_dim, hierarchy_cfg, granularities, folder, description " +
                     "FROM dmp_dimension WHERE model_code = ? ORDER BY id ASC", modelCode));
             item.put("metrics", metaJdbc.queryForList(
                     "SELECT metric_code, metric_name, metric_type, unit, format_pattern, biz_caliber, biz_owner, tech_owner, current_version " +
@@ -326,6 +331,22 @@ public class BiDataServiceController {
     /**
      * M6.3 慢查询中止接口：按 traceId 取消正在执行的 DuckDB Statement 并释放计算资源。
      */
+    /**
+     * 跨模型指标 Drill-Across 联合查询接口：按全局一致性维度对齐多个语义模型的指标，动态拼出逻辑宽表。
+     */
+    @PostMapping("/metrics/drill-across")
+    public Map<String, Object> drillAcrossMetrics(
+            @RequestBody DrillAcrossQueryRequest request,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Role", required = false) String userRole,
+            @RequestHeader(value = "X-User-Region", required = false) String userRegion) {
+        String traceId = "tr_" + UUID.randomUUID().toString().substring(0, 8);
+        Map<String, String> userAttrs = new HashMap<>();
+        if (userId != null) userAttrs.put("userId", decodeHeader(userId));
+        if (userRegion != null) userAttrs.put("region", decodeHeader(userRegion));
+        return ok(traceId, conformedDimensionService.executeDrillAcross(request, userRole, userAttrs));
+    }
+
     @PostMapping("/metrics/query/{traceId}/cancel")
     public Map<String, Object> cancelMetricQuery(@org.springframework.web.bind.annotation.PathVariable String traceId) {
         boolean cancelled = duckDbQueryEngine.cancelQuery(traceId);

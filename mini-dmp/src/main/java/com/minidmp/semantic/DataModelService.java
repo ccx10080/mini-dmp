@@ -48,6 +48,7 @@ public class DataModelService {
         try {
             metaJdbc.execute("ALTER TABLE dmp_semantic_model ADD COLUMN IF NOT EXISTS default_filter TEXT");
             metaJdbc.execute("ALTER TABLE dmp_dimension ADD COLUMN IF NOT EXISTS folder VARCHAR(64)");
+            metaJdbc.execute("ALTER TABLE dmp_dimension ADD COLUMN IF NOT EXISTS conformed_code VARCHAR(64)");
         } catch (Exception ignored) {
             // 兼容独立测试或首次建表前阶段
         }
@@ -77,7 +78,7 @@ public class DataModelService {
             item.put("defaultFilter", r.get("default_filter") == null ? "" : String.valueOf(r.get("default_filter")));
 
             List<Map<String, Object>> rawDims = metaJdbc.queryForList(
-                    "SELECT id, dim_code, dim_name, sql_expr, data_type, is_time_dim, hierarchy_cfg, granularities, folder, description " +
+                    "SELECT id, dim_code, dim_name, conformed_code, sql_expr, data_type, is_time_dim, hierarchy_cfg, granularities, folder, description " +
                     "FROM dmp_dimension WHERE model_code = ? ORDER BY id ASC",
                     modelCode);
             List<Map<String, Object>> enrichedDims = new ArrayList<>();
@@ -144,11 +145,14 @@ public class DataModelService {
                 String granularitiesJson = toJson(d.get("granularities") instanceof List<?> l ? l : (isTime ? List.of("day", "week", "month") : List.of()));
                 String folder = d.get("folder") == null ? "" : String.valueOf(d.get("folder")).trim();
                 if (folder.length() > 64) folder = folder.substring(0, 64);
+                Object rawConformed = d.containsKey("conformedCode") ? d.get("conformedCode") : d.get("conformed_code");
+                String conformedCode = rawConformed == null ? null : String.valueOf(rawConformed).trim();
+                if (conformedCode != null && conformedCode.isBlank()) conformedCode = null;
                 String desc = d.get("description") == null ? "" : String.valueOf(d.get("description"));
                 metaJdbc.update(
-                        "INSERT INTO dmp_dimension (dim_code, dim_name, model_code, sql_expr, data_type, is_time_dim, hierarchy_cfg, granularities, folder, description) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        dimCode, dimName, modelCode, sqlExpr, dataType, isTime, hierarchyJson, granularitiesJson, folder, desc);
+                        "INSERT INTO dmp_dimension (dim_code, dim_name, model_code, conformed_code, sql_expr, data_type, is_time_dim, hierarchy_cfg, granularities, folder, description) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        dimCode, dimName, modelCode, conformedCode, sqlExpr, dataType, isTime, hierarchyJson, granularitiesJson, folder, desc);
             }
         }
 
@@ -317,6 +321,10 @@ public class DataModelService {
             y.append("    name: ").append(d.get("dim_name")).append("\n");
             y.append("    expr: \"").append(d.get("sql_expr")).append("\"\n");
             y.append("    type: ").append(d.get("data_type")).append("\n");
+            String conformed = d.get("conformed_code") == null ? "" : String.valueOf(d.get("conformed_code")).trim();
+            if (!conformed.isBlank()) {
+                y.append("    conformed_dim: ").append(conformed).append("\n");
+            }
             String folder = d.get("folder") == null ? "" : String.valueOf(d.get("folder")).trim();
             if (!folder.isBlank()) {
                 y.append("    folder: \"").append(folder.replace("\"", "\\\"")).append("\"\n");
