@@ -107,13 +107,36 @@
       </div>
 
       <div class="wb-tb-right">
-        <a-tooltip :content="`Cron: ${currentWf.cronExpression || '仅手动'} · 失败重试 ${currentWf.maxRetries} 次`">
-          <a-button size="small" @click="cronModal = true">定时与重试</a-button>
+        <a-tag v-if="activeInstanceStatus" :color="instanceStatusColor(activeInstanceStatus)" bordered size="small">
+          {{ activeInstanceStatus }}
+        </a-tag>
+        <a-tooltip
+          :content="`Cron: ${currentWf.cronExpression || '仅手动'} · 重试 ${currentWf.maxRetries} 次 · 整体超时 ${currentWf.timeoutSec || '不限'}s · 节点超时 ${currentWf.nodeTimeoutSec || '不限'}s`"
+        >
+          <a-button size="small" @click="cronModal = true">定时与超时</a-button>
         </a-tooltip>
+        <a-button size="small" @click="openDependencyModal">上游依赖</a-button>
         <a-button size="small" @click="openHistory({ workflow_code: currentWf.workflowCode, workflow_name: currentWf.workflowName })">
           历史
         </a-button>
         <a-button size="small" type="outline" :loading="saving" @click="saveCurrent">保存发布</a-button>
+        <a-button
+          v-if="activeInstanceId && activeInstanceStatus === 'WAITING'"
+          size="small"
+          type="outline"
+          status="warning"
+          @click="forceRunActiveInstance(activeInstanceId)"
+        >
+          强制运行
+        </a-button>
+        <a-button
+          v-if="activeInstanceId && (activeInstanceStatus === 'RUNNING' || activeInstanceStatus === 'WAITING')"
+          size="small"
+          status="danger"
+          @click="stopActiveInstance(activeInstanceId)"
+        >
+          停止
+        </a-button>
         <a-button type="primary" size="small" :loading="running" @click="runCurrent">
           <template #icon><icon-play-arrow /></template>
           试运行
@@ -578,9 +601,18 @@
   <a-drawer
     v-model:visible="historyVisible"
     :title="`运行历史实例 · ${historyWfName}`"
-    :width="680"
+    :width="820"
     :footer="false"
   >
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
+      <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+        支持 6 态生命周期（WAITING / RUNNING / SUCCESS / FAILED / TIMEOUT / INTERRUPTED）与主动干预
+      </span>
+      <a-space size="mini">
+        <a-button size="mini" @click="triggerWaitingScan">立即扫描 WAITING</a-button>
+        <a-button size="mini" type="outline" :loading="historyLoading" @click="refreshHistory">刷新</a-button>
+      </a-space>
+    </div>
     <a-table
       :data="historyInstances"
       :loading="historyLoading"
@@ -589,30 +621,60 @@
       :bordered="{ wrapper: true, cell: false }"
     >
       <template #columns>
-        <a-table-column title="触发方式" data-index="trigger_type" :width="95" />
-        <a-table-column title="状态" :width="95">
+        <a-table-column title="触发方式" data-index="trigger_type" :width="110" />
+        <a-table-column title="状态" :width="115">
           <template #cell="{ record }">
-            <a-tag :color="record.status === 'SUCCESS' ? 'green' : 'red'" bordered>{{ record.status }}</a-tag>
+            <a-tag :color="instanceStatusColor(record.status)" bordered>{{ record.status }}</a-tag>
           </template>
         </a-table-column>
-        <a-table-column title="耗时(ms)" data-index="duration_ms" :width="95" />
-        <a-table-column title="完成时间" data-index="finished_at" :width="175" />
-        <a-table-column title="操作" :width="100">
+        <a-table-column title="耗时(ms)" data-index="duration_ms" :width="85" />
+        <a-table-column title="执行节点 / 等待原因">
           <template #cell="{ record }">
-            <a-button size="mini" type="text" @click="inspectInstanceLog = record">查看日志</a-button>
+            <span v-if="record.waiting_reason" style="color: #d25f00; font-size: 12px">{{ record.waiting_reason }}</span>
+            <span v-else style="font-size: 12px; color: var(--dmp-text-secondary)">{{ record.executed_node || '-' }}</span>
+          </template>
+        </a-table-column>
+        <a-table-column title="时间" :width="165">
+          <template #cell="{ record }">{{ formatTime(record.finished_at || record.started_at) }}</template>
+        </a-table-column>
+        <a-table-column title="操作" :width="155">
+          <template #cell="{ record }">
+            <a-space size="mini">
+              <a-button size="mini" type="text" @click="inspectInstanceLog = record">日志</a-button>
+              <a-button
+                v-if="record.status === 'WAITING'"
+                size="mini"
+                type="text"
+                status="warning"
+                @click="forceRunActiveInstance(record.id)"
+              >
+                强拉
+              </a-button>
+              <a-button
+                v-if="record.status === 'RUNNING' || record.status === 'WAITING'"
+                size="mini"
+                type="text"
+                status="danger"
+                @click="stopActiveInstance(record.id)"
+              >
+                停止
+              </a-button>
+            </a-space>
           </template>
         </a-table-column>
       </template>
     </a-table>
 
     <div v-if="inspectInstanceLog" class="cfg-preview-card" style="margin-top: 14px">
-      <div class="cfg-preview-title">实例日志详情（{{ inspectInstanceLog.finished_at }}）</div>
-      <pre class="history-log-pre">{{ inspectInstanceLog.logs_text }}</pre>
+      <div class="cfg-preview-title">
+        实例日志详情（{{ inspectInstanceLog.status }} · {{ formatTime(inspectInstanceLog.finished_at || inspectInstanceLog.started_at) }}）
+      </div>
+      <pre class="history-log-pre">{{ inspectInstanceLog.logs_text || '暂无日志输出' }}</pre>
     </div>
   </a-drawer>
 
-  <!-- 定时调度与失败自动重试配置弹窗 -->
-  <a-modal v-model:visible="cronModal" title="工作流调度与节点自动重试配置" @ok="saveCurrent">
+  <!-- 定时调度、重试与超时配置弹窗 -->
+  <a-modal v-model:visible="cronModal" title="工作流调度、重试与超时配置" @ok="saveCurrent">
     <a-form :model="currentWf" layout="vertical" size="small">
       <a-form-item label="工作流名称">
         <a-input v-model="currentWf.workflowName" />
@@ -640,7 +702,101 @@
           </a-form-item>
         </a-col>
       </a-row>
+      <a-row :gutter="12">
+        <a-col :span="12">
+          <a-form-item label="工作流整体超时 (秒，0 不限)">
+            <a-input-number v-model="currentWf.timeoutSec" :min="0" :max="86400" />
+          </a-form-item>
+        </a-col>
+        <a-col :span="12">
+          <a-form-item label="单节点超时 (秒，0 不限)">
+            <a-input-number v-model="currentWf.nodeTimeoutSec" :min="0" :max="86400" />
+          </a-form-item>
+        </a-col>
+      </a-row>
     </a-form>
+  </a-modal>
+
+  <!-- 跨工作流 / 上游依赖配置弹窗 -->
+  <a-modal
+    v-model:visible="depModalVisible"
+    :title="`上游依赖门禁 · ${currentWf.workflowName}`"
+    :width="720"
+    :ok-loading="depSaving"
+    ok-text="保存依赖"
+    @ok="saveDependencies"
+  >
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
+      <span style="font-size: 12px; color: var(--dmp-text-secondary)">
+        运行前校验上游是否在时间窗口内成功；未就绪自动转入 WAITING，后台每 20 秒补偿扫描唤醒（内置跨工作流环路检测）。
+      </span>
+      <a-button size="mini" type="primary" @click="addDepRow">+ 添加上游</a-button>
+    </div>
+    <a-table
+      :data="depItems"
+      :loading="depLoading"
+      :pagination="false"
+      size="small"
+      :bordered="{ wrapper: true, cell: false }"
+    >
+      <template #columns>
+        <a-table-column title="上游类型" :width="135">
+          <template #cell="{ record }">
+            <a-select v-model="record.upstreamType" size="mini" @change="record.upstreamCode = ''">
+              <a-option value="WORKFLOW">工作流 (WORKFLOW)</a-option>
+              <a-option value="SYNC_TASK">集成任务 (SYNC_TASK)</a-option>
+              <a-option value="JOB">调度作业 (JOB)</a-option>
+            </a-select>
+          </template>
+        </a-table-column>
+        <a-table-column title="上游编码">
+          <template #cell="{ record }">
+            <a-select
+              v-if="record.upstreamType === 'WORKFLOW'"
+              v-model="record.upstreamCode"
+              size="mini"
+              allow-search
+              placeholder="选择上游工作流"
+            >
+              <a-option
+                v-for="wf in workflows.filter((w) => w.workflow_code !== currentWf.workflowCode)"
+                :key="wf.workflow_code"
+                :value="wf.workflow_code"
+              >
+                {{ wf.workflow_name }} ({{ wf.workflow_code }})
+              </a-option>
+            </a-select>
+            <a-select
+              v-else-if="record.upstreamType === 'SYNC_TASK'"
+              v-model="record.upstreamCode"
+              size="mini"
+              allow-search
+              placeholder="选择上游同步任务"
+            >
+              <a-option v-for="t in syncTasks" :key="t.task_code" :value="t.task_code">
+                {{ t.task_name }} ({{ t.task_code }})
+              </a-option>
+            </a-select>
+            <a-input v-else v-model="record.upstreamCode" size="mini" placeholder="输入调度作业编码" />
+          </template>
+        </a-table-column>
+        <a-table-column title="时间窗口(分)" :width="125">
+          <template #cell="{ record }">
+            <a-input-number v-model="record.windowMinutes" size="mini" :min="1" :max="43200" />
+          </template>
+        </a-table-column>
+        <a-table-column title="启用" :width="68">
+          <template #cell="{ record }">
+            <a-switch v-model="record.enabled" size="small" />
+          </template>
+        </a-table-column>
+        <a-table-column title="操作" :width="64">
+          <template #cell="{ rowIndex }">
+            <a-button size="mini" type="text" status="danger" @click="depItems.splice(rowIndex, 1)">移除</a-button>
+          </template>
+        </a-table-column>
+      </template>
+    </a-table>
   </a-modal>
 
   <!-- 新建工作流弹窗 -->
@@ -708,9 +864,19 @@ const newWfForm = reactive({ workflowCode: '', workflowName: '', description: ''
 
 const historyVisible = ref(false);
 const historyLoading = ref(false);
+const historyWfCode = ref('');
 const historyWfName = ref('');
 const historyInstances = ref<any[]>([]);
 const inspectInstanceLog = ref<any | null>(null);
+
+const activeInstanceId = ref<number | null>(null);
+const activeInstanceStatus = ref<string>('');
+let pollTimer: number | null = null;
+
+const depModalVisible = ref(false);
+const depLoading = ref(false);
+const depSaving = ref(false);
+const depItems = ref<Array<{ upstreamType: string; upstreamCode: string; windowMinutes: number; enabled: boolean }>>([]);
 
 const cleanSourceColumns = ref<string[]>([]);
 const sqlPreviewLoading = ref(false);
@@ -723,6 +889,8 @@ const currentWf = reactive({
   cronExpression: '',
   maxRetries: 1,
   retryIntervalSec: 5,
+  timeoutSec: 0,
+  nodeTimeoutSec: 0,
   nodes: [] as any[],
   edges: [] as Array<{ from: string; to: string }>,
 });
@@ -805,9 +973,21 @@ function nodeSummary(n: any) {
   return '-';
 }
 
+function instanceStatusColor(status: string) {
+  if (status === 'SUCCESS') return 'green';
+  if (status === 'RUNNING') return 'arcoblue';
+  if (status === 'WAITING') return 'gold';
+  if (status === 'TIMEOUT') return 'orangered';
+  if (status === 'INTERRUPTED') return 'purple';
+  return 'red';
+}
+
 function nodeStateClass(id: string) {
   const s = nodeStates.value[id]?.status;
   if (s === 'SUCCESS') return 'success';
+  if (s === 'RUNNING') return 'running';
+  if (s === 'TIMEOUT') return 'timeout';
+  if (s === 'INTERRUPTED') return 'interrupted';
   if (s === 'FAILED') return 'failed';
   if (s === 'BLOCKED') return 'blocked';
   return '';
@@ -816,7 +996,10 @@ function nodeStateClass(id: string) {
 function nodeStateLabel(id: string) {
   const st = nodeStates.value[id];
   if (!st) return '待运行';
+  if (st.status === 'RUNNING') return '运行中...';
   if (st.status === 'SUCCESS') return `成功 ${st.durationMs}ms`;
+  if (st.status === 'TIMEOUT') return '超时';
+  if (st.status === 'INTERRUPTED') return '已终止';
   if (st.status === 'FAILED') return '失败';
   if (st.status === 'BLOCKED') return '已阻断';
   return st.status;
@@ -1080,15 +1263,55 @@ async function previewSql() {
   }
 }
 
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function startPollingInstance(instanceId: number) {
+  stopPolling();
+  pollTimer = window.setInterval(async () => {
+    try {
+      const inst = await dmpApi.getWorkflowInstance(instanceId);
+      activeInstanceStatus.value = inst.status || '';
+      nodeStates.value = inst.nodeStates || {};
+      execLogs.value = inst.logs || (inst.logs_text ? String(inst.logs_text).split('\n') : []);
+      if (inst.status && inst.status !== 'RUNNING' && inst.status !== 'WAITING') {
+        stopPolling();
+        running.value = false;
+        if (inst.status === 'SUCCESS') {
+          Message.success(`流水线执行成功 (${inst.duration_ms ?? 0}ms)`);
+        } else if (inst.status === 'TIMEOUT') {
+          Message.error(`流水线执行超时 (${inst.duration_ms ?? 0}ms)`);
+        } else if (inst.status === 'INTERRUPTED') {
+          Message.warning('流水线已被主动停止');
+        } else {
+          Message.warning(`流水线结束，状态：${inst.status}`);
+        }
+      }
+    } catch {
+      stopPolling();
+      running.value = false;
+    }
+  }, 1500);
+}
+
 function enterCanvas(code: string) {
   const wf = workflows.value.find((w) => w.workflow_code === code);
   if (!wf) return;
+  stopPolling();
+  activeInstanceId.value = null;
+  activeInstanceStatus.value = '';
   currentWf.workflowCode = wf.workflow_code;
   currentWf.workflowName = wf.workflow_name;
   currentWf.description = wf.description || '';
   currentWf.cronExpression = wf.cron_expression || '';
   currentWf.maxRetries = Number(wf.max_retries ?? 1);
   currentWf.retryIntervalSec = Number(wf.retry_interval_sec ?? 5);
+  currentWf.timeoutSec = Number(wf.timeout_sec ?? 0);
+  currentWf.nodeTimeoutSec = Number(wf.node_timeout_sec ?? 0);
   currentWf.nodes = JSON.parse(JSON.stringify(wf.dag?.nodes || []));
   currentWf.edges = JSON.parse(JSON.stringify(wf.dag?.edges || []));
   selectedNodeId.value = null;
@@ -1100,6 +1323,7 @@ function enterCanvas(code: string) {
 }
 
 function exitCanvas() {
+  stopPolling();
   viewMode.value = 'list';
   loadAll();
 }
@@ -1163,6 +1387,8 @@ async function saveCurrent() {
       cronExpression: currentWf.cronExpression,
       maxRetries: currentWf.maxRetries,
       retryIntervalSec: currentWf.retryIntervalSec,
+      timeoutSec: currentWf.timeoutSec,
+      nodeTimeoutSec: currentWf.nodeTimeoutSec,
       dag: { nodes: currentWf.nodes, edges: currentWf.edges },
     });
     cronModal.value = false;
@@ -1181,18 +1407,96 @@ async function runCurrent() {
   logsExpanded.value = true;
   try {
     await saveCurrent();
-    const res = await dmpApi.runWorkflow(currentWf.workflowCode);
-    nodeStates.value = res.nodeStates || {};
-    execLogs.value = res.logs || [];
-    if (res.status === 'SUCCESS') {
-      Message.success(`流水线执行成功 (${res.durationMs}ms)`);
+    const res = await dmpApi.runWorkflow(currentWf.workflowCode, { async: true });
+    const instId = Number(res.instanceId || 0);
+    activeInstanceId.value = instId || null;
+    activeInstanceStatus.value = res.status || 'RUNNING';
+    if (res.nodeStates) nodeStates.value = res.nodeStates;
+    if (res.logs) execLogs.value = res.logs;
+    if (res.status === 'WAITING') {
+      Message.warning(`上游依赖未就绪，已进入 WAITING：${res.waitingReason || ''}`);
+      if (instId) startPollingInstance(instId);
+    } else if (instId && res.status === 'RUNNING') {
+      Message.info('流水线已异步提交，正在实时追踪节点状态');
+      startPollingInstance(instId);
     } else {
-      Message.warning(`流水线存在失败或阻断节点 (${res.durationMs}ms)`);
+      running.value = false;
+      if (res.status === 'SUCCESS') {
+        Message.success(`流水线执行成功 (${res.durationMs}ms)`);
+      } else {
+        Message.warning(`流水线结束，状态：${res.status}`);
+      }
     }
+  } catch (e: any) {
+    running.value = false;
+    Message.error(e.message);
+  }
+}
+
+async function stopActiveInstance(instanceId: number) {
+  try {
+    await dmpApi.stopWorkflowInstance(instanceId);
+    Message.warning('已下发集群停止指令');
+    if (historyVisible.value) await refreshHistory();
+  } catch (e: any) {
+    Message.error(e.message);
+  }
+}
+
+async function forceRunActiveInstance(instanceId: number) {
+  try {
+    await dmpApi.forceRunWorkflowInstance(instanceId);
+    Message.success('已跳过上游门禁并强制拉起运行');
+    if (activeInstanceId.value === instanceId) {
+      activeInstanceStatus.value = 'RUNNING';
+      running.value = true;
+      startPollingInstance(instanceId);
+    }
+    if (historyVisible.value) await refreshHistory();
+  } catch (e: any) {
+    Message.error(e.message);
+  }
+}
+
+async function openDependencyModal() {
+  if (!currentWf.workflowCode) return;
+  depModalVisible.value = true;
+  depLoading.value = true;
+  try {
+    const res = await dmpApi.listWorkflowDependencies(currentWf.workflowCode);
+    depItems.value = (res.items || []).map((d: any) => ({
+      upstreamType: d.upstream_type || d.upstreamType || 'WORKFLOW',
+      upstreamCode: d.upstream_code || d.upstreamCode || '',
+      windowMinutes: Number(d.window_minutes ?? d.windowMinutes ?? 1440),
+      enabled: d.enabled !== false,
+    }));
   } catch (e: any) {
     Message.error(e.message);
   } finally {
-    running.value = false;
+    depLoading.value = false;
+  }
+}
+
+function addDepRow() {
+  depItems.value.push({
+    upstreamType: 'WORKFLOW',
+    upstreamCode: '',
+    windowMinutes: 1440,
+    enabled: true,
+  });
+}
+
+async function saveDependencies() {
+  depSaving.value = true;
+  try {
+    const valid = depItems.value.filter((d) => d.upstreamCode && d.upstreamCode.trim());
+    await dmpApi.saveWorkflowDependencies(currentWf.workflowCode, valid);
+    depModalVisible.value = false;
+    Message.success('上游依赖配置已保存（环路校验通过）');
+  } catch (e: any) {
+    Message.error(e.message);
+  } finally {
+    depSaving.value = false;
   }
 }
 
@@ -1202,8 +1506,10 @@ async function runWorkflowFromList(code: string) {
     const res = await dmpApi.runWorkflow(code);
     if (res.status === 'SUCCESS') {
       Message.success(`工作流 ${code} 运行成功 (${res.durationMs}ms)`);
+    } else if (res.status === 'WAITING') {
+      Message.warning(`工作流 ${code} 上游未就绪，已进入 WAITING 等待补偿唤醒`);
     } else {
-      Message.warning(`工作流 ${code} 运行失败，请查看运行历史日志`);
+      Message.warning(`工作流 ${code} 结束，状态：${res.status}`);
     }
   } catch (e: any) {
     Message.error(e.message);
@@ -1234,22 +1540,39 @@ function confirmDeleteWf(record: any) {
   });
 }
 
-async function openHistory(wf: any) {
-  historyWfName.value = wf.workflow_name || wf.workflow_code;
-  historyVisible.value = true;
+async function refreshHistory() {
+  if (!historyWfCode.value) return;
   historyLoading.value = true;
-  inspectInstanceLog.value = null;
   try {
-    const res = await dmpApi.listWorkflowInstances(wf.workflow_code);
+    const res = await dmpApi.listWorkflowInstances(historyWfCode.value);
     historyInstances.value = res.items || [];
     if (historyInstances.value.length) {
-      inspectInstanceLog.value = historyInstances.value[0];
+      const curId = inspectInstanceLog.value?.id;
+      inspectInstanceLog.value = historyInstances.value.find((x) => x.id === curId) || historyInstances.value[0];
     }
   } catch (e: any) {
     Message.error(e.message);
   } finally {
     historyLoading.value = false;
   }
+}
+
+async function triggerWaitingScan() {
+  try {
+    const res = await dmpApi.scanWaitingWorkflows();
+    Message.success(`补偿扫描完成，唤醒 ${res.resumedCount ?? 0} 个 WAITING 实例`);
+    await refreshHistory();
+  } catch (e: any) {
+    Message.error(e.message);
+  }
+}
+
+async function openHistory(wf: any) {
+  historyWfCode.value = wf.workflow_code;
+  historyWfName.value = wf.workflow_name || wf.workflow_code;
+  historyVisible.value = true;
+  inspectInstanceLog.value = null;
+  await refreshHistory();
 }
 
 onMounted(() => {
@@ -1259,6 +1582,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  stopPolling();
   window.removeEventListener('mousemove', onMouseMove);
   window.removeEventListener('mouseup', onMouseUp);
 });
@@ -1461,8 +1785,22 @@ onUnmounted(() => {
   box-shadow: 0 0 0 3px var(--dmp-accent-soft);
 }
 
+.wb-node.running {
+  border-color: #165dff;
+  box-shadow: 0 0 0 3px rgba(22, 93, 255, 0.16);
+}
+
 .wb-node.success {
   border-color: #00b42a;
+}
+
+.wb-node.timeout {
+  border-color: #ff7d00;
+}
+
+.wb-node.interrupted {
+  border-color: #722ed1;
+  border-style: dashed;
 }
 
 .wb-node.failed {

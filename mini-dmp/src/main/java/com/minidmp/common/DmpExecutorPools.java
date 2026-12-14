@@ -24,10 +24,13 @@ public class DmpExecutorPools {
 
     private static final ThreadPoolExecutor SYNC_BATCH_POOL = buildPool("dmp-sync-batch", 4, 12, 128);
     private static final ThreadPoolExecutor SYNC_SHARD_POOL = buildPool("dmp-sync-shard", 4, 16, 256);
+    private static final ThreadPoolExecutor WORKFLOW_ORCHESTRATOR_POOL = buildPool("dmp-wf-orch", 2, 8, 64);
     private static final ThreadPoolExecutor WORKFLOW_DAG_POOL = buildPool("dmp-wf-dag", 4, 12, 128);
+    private static final ThreadPoolExecutor WORKFLOW_NODE_POOL = buildPool("dmp-wf-node", 4, 16, 128);
     private static final ThreadPoolExecutor ETL_MDI_POOL = buildPool("dmp-etl-mdi", 4, 12, 128);
     private static final ThreadPoolExecutor REPORT_ASYNC_POOL = buildPool("dmp-report-async", 2, 6, 64);
     private static final ScheduledThreadPoolExecutor CDC_SCHEDULER_POOL = buildScheduledPool("dmp-cdc-sched", 4);
+    private static final ScheduledThreadPoolExecutor WORKFLOW_TIMEOUT_POOL = buildScheduledPool("dmp-wf-timeout", 2);
 
     public static ExecutorService syncBatchPool() {
         return SYNC_BATCH_POOL;
@@ -37,8 +40,16 @@ public class DmpExecutorPools {
         return SYNC_SHARD_POOL;
     }
 
+    public static ExecutorService workflowOrchestratorPool() {
+        return WORKFLOW_ORCHESTRATOR_POOL;
+    }
+
     public static ExecutorService workflowDagPool() {
         return WORKFLOW_DAG_POOL;
+    }
+
+    public static ExecutorService workflowNodePool() {
+        return WORKFLOW_NODE_POOL;
     }
 
     public static ExecutorService etlMdiPool() {
@@ -53,14 +64,21 @@ public class DmpExecutorPools {
         return CDC_SCHEDULER_POOL;
     }
 
+    public static ScheduledExecutorService workflowTimeoutScheduler() {
+        return WORKFLOW_TIMEOUT_POOL;
+    }
+
     public static Map<String, Object> getPoolStats() {
         Map<String, Object> stats = new LinkedHashMap<>();
         stats.put("syncBatch", describe(SYNC_BATCH_POOL));
         stats.put("syncShard", describe(SYNC_SHARD_POOL));
+        stats.put("workflowOrchestrator", describe(WORKFLOW_ORCHESTRATOR_POOL));
         stats.put("workflowDag", describe(WORKFLOW_DAG_POOL));
+        stats.put("workflowNode", describe(WORKFLOW_NODE_POOL));
         stats.put("etlMdi", describe(ETL_MDI_POOL));
         stats.put("reportAsync", describe(REPORT_ASYNC_POOL));
         stats.put("cdcScheduler", describe(CDC_SCHEDULER_POOL));
+        stats.put("workflowTimeout", describe(WORKFLOW_TIMEOUT_POOL));
         return stats;
     }
 
@@ -110,9 +128,12 @@ public class DmpExecutorPools {
     public void shutdownAll() {
         SYNC_BATCH_POOL.shutdown();
         SYNC_SHARD_POOL.shutdown();
+        WORKFLOW_ORCHESTRATOR_POOL.shutdown();
         WORKFLOW_DAG_POOL.shutdown();
+        WORKFLOW_NODE_POOL.shutdown();
         ETL_MDI_POOL.shutdown();
         REPORT_ASYNC_POOL.shutdown();
         CDC_SCHEDULER_POOL.shutdownNow();
+        WORKFLOW_TIMEOUT_POOL.shutdownNow();
     }
 }

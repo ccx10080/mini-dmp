@@ -1424,8 +1424,29 @@ export const dmpApi = {
   listWorkflows: () => apiRequest<{ items: any[] }>('/api/v1/workflows'),
   saveWorkflow: (body: any) => apiRequest('/api/v1/workflows', { method: 'POST', body: JSON.stringify(body) }),
   deleteWorkflow: (code: string) => apiRequest(`/api/v1/workflows/${encodeURIComponent(code)}`, { method: 'DELETE' }),
-  runWorkflow: (code: string) => apiRequest<any>(`/api/v1/workflows/${encodeURIComponent(code)}/run`, { method: 'POST' }, LONG_TASK_TIMEOUT_MS),
+  runWorkflow: (code: string, opts?: { async?: boolean; skipDependencies?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.async) qs.set('async', 'true');
+    if (opts?.skipDependencies) qs.set('skipDependencies', 'true');
+    const s = qs.toString();
+    return apiRequest<any>(
+      `/api/v1/workflows/${encodeURIComponent(code)}/run${s ? `?${s}` : ''}`,
+      { method: 'POST' },
+      opts?.async ? DEFAULT_TIMEOUT_MS : LONG_TASK_TIMEOUT_MS
+    );
+  },
   listWorkflowInstances: (code: string) => apiRequest<{ items: any[] }>(`/api/v1/workflows/${encodeURIComponent(code)}/instances`),
+  getWorkflowInstance: (id: number) => apiRequest<any>(`/api/v1/workflows/instances/${id}`),
+  stopWorkflowInstance: (id: number) => apiRequest<any>(`/api/v1/workflows/instances/${id}/stop`, { method: 'POST' }),
+  forceRunWorkflowInstance: (id: number) => apiRequest<any>(`/api/v1/workflows/instances/${id}/force-run`, { method: 'POST' }),
+  listWorkflowDependencies: (code: string) =>
+    apiRequest<{ items: any[] }>(`/api/v1/workflows/${encodeURIComponent(code)}/dependencies`),
+  saveWorkflowDependencies: (code: string, items: any[]) =>
+    apiRequest<{ items: any[] }>(`/api/v1/workflows/${encodeURIComponent(code)}/dependencies`, {
+      method: 'PUT',
+      body: JSON.stringify({ items }),
+    }),
+  scanWaitingWorkflows: () => apiRequest<{ resumedCount: number }>('/api/v1/workflows/waiting/scan', { method: 'POST' }),
 
   // 集群节点监控与负载保护
   getClusterOverview: () => apiRequest<any>('/api/v1/cluster/overview'),

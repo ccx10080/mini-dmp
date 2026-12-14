@@ -92,9 +92,15 @@ public class EtlSyncJob implements Job {
                 }
                 case "WORKFLOW" -> {
                     Map<String, Object> res = workflowDagEngine.executeWorkflow(targetRef, triggerType);
-                    message = "DAG 流水线执行结束 [" + res.get("status") + "]，耗时 " + res.get("durationMs") + "ms";
-                    if (!"SUCCESS".equals(res.get("status"))) {
-                        throw new IllegalStateException(message);
+                    String wfStatus = String.valueOf(res.get("status"));
+                    if ("WAITING".equals(wfStatus)) {
+                        status = "WAITING";
+                        message = "DAG 流水线进入 WAITING 等待上游: " + res.get("waitingReason");
+                    } else {
+                        message = "DAG 流水线执行结束 [" + wfStatus + "]，耗时 " + res.get("durationMs") + "ms";
+                        if (!"SUCCESS".equals(wfStatus)) {
+                            throw new IllegalStateException(message);
+                        }
                     }
                 }
                 default -> {
