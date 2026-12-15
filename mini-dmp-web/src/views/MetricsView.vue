@@ -1,8 +1,18 @@
 <template>
   <div class="metrics-master-detail">
-    <!-- 左侧语义模型、类型、认证等级与热度目录树 -->
+    <!-- 左侧纯语义模型目录 -->
     <aside class="dmp-card metrics-tree-card">
-      <div class="mt-section-label">语义模型目录</div>
+      <div class="mt-header">
+        <span class="mt-section-label">语义模型目录</span>
+        <span class="mt-model-total">{{ modelDirectoryItems.length }}</span>
+      </div>
+      <a-input
+        v-model="modelSearchKeyword"
+        size="mini"
+        placeholder="搜索模型名称或编码..."
+        allow-clear
+        class="mt-search"
+      />
       <div class="mt-tree-list">
         <button
           type="button"
@@ -13,96 +23,31 @@
           <span class="mt-tree-name">全部指标</span>
           <span class="mt-tree-cnt">{{ metrics.length }}</span>
         </button>
+        <div v-if="filteredModelDirectoryItems.length" class="mt-divider" />
         <button
-          v-for="m in modelDirectoryItems"
+          v-for="m in filteredModelDirectoryItems"
           :key="m.code"
           type="button"
           class="mt-tree-item"
           :class="{ 'is-active': modelFilter === m.code }"
           @click="modelFilter = m.code"
         >
-          <span class="mt-tree-name" :title="m.name">{{ m.name }}</span>
+          <span class="mt-tree-name" :title="`${m.name} (${m.code})`">{{ m.name }}</span>
           <span class="mt-tree-cnt">{{ m.count }}</span>
         </button>
-      </div>
-
-      <div class="mt-divider" />
-      <div class="mt-section-label">指标类型</div>
-      <div class="mt-tree-list">
-        <button
-          v-for="t in typeDirectoryItems"
-          :key="t.value || 'ALL'"
-          type="button"
-          class="mt-tree-item"
-          :class="{ 'is-active': (typeFilter || '') === t.value }"
-          @click="typeFilter = t.value"
-        >
-          <span class="mt-tree-name">{{ t.label }}</span>
-          <span class="mt-tree-cnt">{{ t.count }}</span>
-        </button>
-      </div>
-
-      <div class="mt-divider" />
-      <div class="mt-section-label">认证等级</div>
-      <div class="mt-tree-list">
-        <button
-          v-for="c in certDirectoryItems"
-          :key="c.value || 'ALL_CERT'"
-          type="button"
-          class="mt-tree-item"
-          :class="{ 'is-active': (certFilter || '') === c.value }"
-          @click="certFilter = c.value"
-        >
-          <span class="mt-tree-name">{{ c.label }}</span>
-          <span class="mt-tree-cnt">{{ c.count }}</span>
-        </button>
-      </div>
-
-      <div class="mt-divider" />
-      <div class="mt-section-label">使用热度 (近30日)</div>
-      <div class="mt-tree-list">
-        <button
-          v-for="h in heatDirectoryItems"
-          :key="h.value || 'ALL_HEAT'"
-          type="button"
-          class="mt-tree-item"
-          :class="{ 'is-active': (heatFilter || '') === h.value }"
-          @click="heatFilter = h.value"
-        >
-          <span class="mt-tree-name">{{ h.label }}</span>
-          <span class="mt-tree-cnt">{{ h.count }}</span>
-        </button>
+        <div v-if="!filteredModelDirectoryItems.length && modelSearchKeyword.trim()" class="mt-empty">
+          无匹配语义模型
+        </div>
       </div>
     </aside>
 
     <!-- 右侧主列表卡片 -->
     <div class="dmp-card metrics-main-card">
-      <div class="dmp-page-header" style="margin-bottom: 12px; flex-wrap: wrap; gap: 10px">
-        <a-space wrap size="small">
-          <a-input-search
-            v-model="keyword"
-            size="small"
-            placeholder="搜索指标编码、名称、公式、口径或标签..."
-            style="width: 240px"
-            allow-clear
-          />
-          <a-select v-model="statusFilter" size="small" placeholder="全部状态" allow-clear style="width: 104px">
-            <a-option value="published">已发布</a-option>
-            <a-option value="draft">草稿</a-option>
-            <a-option value="deprecated">已下线</a-option>
-          </a-select>
-          <a-tag size="small" bordered>当前 {{ filteredMetrics.length }} 项</a-tag>
+      <div class="dmp-page-header" style="margin-bottom: 10px; flex-wrap: wrap; gap: 10px">
+        <a-space wrap size="small" align="center">
+          <span class="metrics-scope-title">{{ currentModelTitle }}</span>
+          <a-tag size="small" bordered>共 {{ filteredMetrics.length }} 项</a-tag>
           <a-tag size="small" color="green" bordered>已发布 {{ publishedCount }}</a-tag>
-          <a-tag
-            v-if="zombieCount > 0"
-            size="small"
-            color="gray"
-            bordered
-            style="cursor: pointer"
-            @click="heatFilter = heatFilter === 'ZOMBIE' ? '' : 'ZOMBIE'"
-          >
-            零查询 {{ zombieCount }}
-          </a-tag>
         </a-space>
         <a-space wrap size="small">
           <a-button size="small" type="outline" @click="openGovernanceDrawer()">
@@ -134,6 +79,42 @@
           <a-button type="primary" size="small" @click="openEditModal(null)">
             <template #icon><icon-plus /></template>
             新建指标
+          </a-button>
+        </a-space>
+      </div>
+
+      <!-- 统一属性筛选栏 -->
+      <div class="metrics-filter-bar">
+        <a-space wrap size="small">
+          <a-input-search
+            v-model="keyword"
+            size="small"
+            placeholder="搜索指标编码、名称、公式、口径或标签..."
+            style="width: 240px"
+            allow-clear
+          />
+          <a-select v-model="typeFilter" size="small" placeholder="指标类型" allow-clear style="width: 118px">
+            <a-option value="ATOMIC">原子指标 ({{ atomicCount }})</a-option>
+            <a-option value="DERIVED">派生指标 ({{ derivedCount }})</a-option>
+            <a-option value="COMPOSITE">复合指标 ({{ compositeCount }})</a-option>
+          </a-select>
+          <a-select v-model="certFilter" size="small" placeholder="认证等级" allow-clear style="width: 126px">
+            <a-option value="GOLD">权威认证 ({{ goldCount }})</a-option>
+            <a-option value="SILVER">团队认证 ({{ silverCount }})</a-option>
+            <a-option value="NONE">未认证 ({{ uncertifiedCount }})</a-option>
+          </a-select>
+          <a-select v-model="heatFilter" size="small" placeholder="30日热度" allow-clear style="width: 132px">
+            <a-option value="HOT">高频热点 ({{ hotCount }})</a-option>
+            <a-option value="WARM">近期活跃 ({{ warmCount }})</a-option>
+            <a-option value="ZOMBIE">零查询 ({{ zombieCount }})</a-option>
+          </a-select>
+          <a-select v-model="statusFilter" size="small" placeholder="发布状态" allow-clear style="width: 108px">
+            <a-option value="published">已发布</a-option>
+            <a-option value="draft">草稿</a-option>
+            <a-option value="deprecated">已下线</a-option>
+          </a-select>
+          <a-button v-if="hasActiveFilters" size="small" type="text" @click="resetFilters">
+            重置筛选
           </a-button>
         </a-space>
       </div>
@@ -1797,6 +1778,7 @@ const approvals = ref<any[]>([]);
 const metricAlerts = ref<any[]>([]);
 const alertChannels = ref<any[]>([]);
 const keyword = ref('');
+const modelSearchKeyword = ref('');
 const modelFilter = ref<string | undefined>(undefined);
 const typeFilter = ref<string | undefined>(undefined);
 const certFilter = ref<string | undefined>(undefined);
@@ -1946,26 +1928,37 @@ const modelDirectoryItems = computed(() => {
   return list;
 });
 
-const typeDirectoryItems = computed(() => [
-  { value: '', label: '全部类型', count: metrics.value.length },
-  { value: 'ATOMIC', label: '原子指标', count: atomicCount.value },
-  { value: 'DERIVED', label: '派生指标', count: derivedCount.value },
-  { value: 'COMPOSITE', label: '复合指标', count: compositeCount.value },
-]);
+const filteredModelDirectoryItems = computed(() => {
+  const q = modelSearchKeyword.value.trim().toLowerCase();
+  if (!q) return modelDirectoryItems.value;
+  return modelDirectoryItems.value.filter(
+    (m) => m.name.toLowerCase().includes(q) || m.code.toLowerCase().includes(q)
+  );
+});
 
-const certDirectoryItems = computed(() => [
-  { value: '', label: '全部认证', count: metrics.value.length },
-  { value: 'GOLD', label: '权威认证 (GOLD)', count: goldCount.value },
-  { value: 'SILVER', label: '团队认证 (SILVER)', count: silverCount.value },
-  { value: 'NONE', label: '未认证', count: uncertifiedCount.value },
-]);
+const currentModelTitle = computed(() => {
+  if (!modelFilter.value) return '全部指标';
+  const found = modelDirectoryItems.value.find((m) => m.code === modelFilter.value);
+  return found ? found.name : modelFilter.value;
+});
 
-const heatDirectoryItems = computed(() => [
-  { value: '', label: '全部热度', count: metrics.value.length },
-  { value: 'HOT', label: '高频热点 (≥10次)', count: hotCount.value },
-  { value: 'WARM', label: '近期活跃 (1-9次)', count: warmCount.value },
-  { value: 'ZOMBIE', label: '零查询僵尸指标', count: zombieCount.value },
-]);
+const hasActiveFilters = computed(() =>
+  Boolean(
+    keyword.value.trim() ||
+      typeFilter.value ||
+      certFilter.value ||
+      heatFilter.value ||
+      statusFilter.value
+  )
+);
+
+function resetFilters() {
+  keyword.value = '';
+  typeFilter.value = undefined;
+  certFilter.value = undefined;
+  heatFilter.value = undefined;
+  statusFilter.value = undefined;
+}
 
 const filteredModifiers = computed(() => {
   if (!modifierModelFilter.value) return modifiers.value;
@@ -3446,11 +3439,27 @@ onMounted(loadAll);
   flex: 1;
   min-width: 0;
 }
+.mt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 8px;
+}
 .mt-section-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
+  color: var(--dmp-text);
+}
+.mt-model-total {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--dmp-text-muted);
-  padding: 2px 8px 6px;
+  background: var(--dmp-surface-subtle);
+  padding: 1px 6px;
+  border-radius: 10px;
+}
+.mt-search {
+  margin-bottom: 8px;
 }
 .mt-tree-list {
   display: flex;
@@ -3496,7 +3505,25 @@ onMounted(loadAll);
 .mt-divider {
   height: 1px;
   background: var(--dmp-border);
-  margin: 10px 4px;
+  margin: 6px 4px;
+}
+.mt-empty {
+  font-size: 12px;
+  color: var(--dmp-text-muted);
+  text-align: center;
+  padding: 14px 6px;
+}
+.metrics-scope-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dmp-text);
+}
+.metrics-filter-bar {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--dmp-surface-subtle);
+  border: 1px solid var(--dmp-border);
 }
 .formula-snippet-bar {
   display: flex;

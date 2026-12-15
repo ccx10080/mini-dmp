@@ -1,103 +1,105 @@
 <template>
   <div>
     <!-- ==================== 视图一：模型列表页 ==================== -->
-    <div v-if="viewMode === 'list'" class="dmp-card">
-      <div class="dmp-page-header" style="margin-bottom: 14px; flex-wrap: wrap; gap: 10px">
-        <a-space wrap size="small">
+    <div v-if="viewMode === 'list'" class="dmp-card dm-list-card">
+      <div class="dm-list-toolbar">
+        <div class="dm-toolbar-left">
           <a-input-search
             v-model="keyword"
             size="small"
-            placeholder="搜索模型编码、名称或事实表..."
-            style="width: 240px"
+            placeholder="搜索模型名称、编码或事实表..."
+            style="width: 220px"
             allow-clear
           />
-          <a-select v-model="domainFilter" size="small" placeholder="全部业务域" allow-clear style="width: 130px">
+          <a-select v-model="domainFilter" size="small" placeholder="全部业务域" allow-clear style="width: 118px">
             <a-option v-for="dm in domainOptions" :key="dm" :value="dm">{{ dm }}</a-option>
           </a-select>
-          <a-button size="small" @click="loadAll">刷新</a-button>
-          <a-space size="mini">
-            <a-tag size="small" bordered>模型 {{ models.length }}</a-tag>
-            <a-tag size="small" color="cyan" bordered>维度 {{ totalDimsCount }}</a-tag>
-            <a-tag size="small" color="purple" bordered>指标 {{ allMetrics.length }}</a-tag>
-            <a-tag size="small" color="green" bordered>预聚合 {{ preAggModelCount }}/{{ models.length }}</a-tag>
-          </a-space>
-        </a-space>
+          <span class="dm-toolbar-meta">
+            {{ filteredModels.length }} 模型 · {{ totalDimsCount }} 维度 · {{ allMetrics.length }} 指标
+          </span>
+        </div>
         <a-space wrap size="small">
           <a-button size="small" @click="openConformedDrawer">
-            一致性维度注册 ({{ conformedDims.length }})
+            一致性维度 ({{ conformedDims.length }})
           </a-button>
-          <a-button size="small" type="outline" @click="openDrillAcrossDrawer">
-            跨模型联合查询 (Drill-Across)
+          <a-button size="small" @click="openDrillAcrossDrawer">
+            跨模型联合查询
           </a-button>
+          <a-button size="small" @click="loadAll">刷新</a-button>
           <a-button type="primary" size="small" @click="openBuilder(null)">
             <template #icon><icon-plus /></template>
-            新建数据模型
+            新建语义模型
           </a-button>
         </a-space>
       </div>
 
       <a-table
+        class="dm-clean-table"
         :data="filteredModels"
         :loading="loading"
         :pagination="{ pageSize: 10 }"
-        size="small"
-        :bordered="{ wrapper: true, cell: false }"
+        :table-layout-fixed="true"
+        size="medium"
+        :bordered="false"
       >
         <template #columns>
-          <a-table-column title="数据模型" :width="230">
+          <a-table-column title="语义模型">
             <template #cell="{ record }">
-              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                <a class="model-name-link" @click="openBuilder(record)">{{ record.model_name }}</a>
-                <a-tooltip v-if="record.default_filter" :content="`默认过滤: ${record.default_filter}`">
-                  <a-tag size="small" color="arcoblue" bordered>默认过滤</a-tag>
-                </a-tooltip>
+              <div class="dm-model-cell">
+                <div class="dm-model-title-row">
+                  <a class="model-name-link" :title="record.model_name" @click="openBuilder(record)">
+                    {{ record.model_name }}
+                  </a>
+                  <span class="dm-domain-pill">{{ record.domain_code || 'default' }}</span>
+                  <a-tooltip v-if="record.default_filter" :content="`默认过滤: ${record.default_filter}`">
+                    <span class="dm-filter-pill">过滤</span>
+                  </a-tooltip>
+                </div>
+                <div class="dm-model-code" :title="record.model_code">{{ record.model_code }}</div>
               </div>
-              <div style="font-size: 11.5px; color: var(--dmp-text-secondary)">
-                <code>{{ record.model_code }}</code>
-              </div>
-            </template>
-          </a-table-column>
-
-          <a-table-column title="业务域" :width="90">
-            <template #cell="{ record }">
-              <a-tag size="small" color="cyan" bordered>{{ record.domain_code || 'default' }}</a-tag>
             </template>
           </a-table-column>
 
           <a-table-column title="中心事实表">
             <template #cell="{ record }">
-              <a-tag color="arcoblue" bordered size="small">{{ record.fact_schema }}.{{ record.fact_table }}</a-tag>
+              <span
+                class="dm-fact-table"
+                :title="`${record.fact_schema}.${record.fact_table}`"
+              >
+                {{ record.fact_schema }}.{{ record.fact_table }}
+              </span>
             </template>
           </a-table-column>
 
-          <a-table-column title="维表 / 维度" :width="155">
+          <a-table-column title="维表与维度" :width="148">
             <template #cell="{ record }">
-              <a-space size="mini" wrap>
+              <div class="dm-stat-cell">
                 <span>{{ record.joins?.length || 0 }} 表 · {{ record.dimensions?.length || 0 }} 维</span>
-                <a-tooltip v-if="record.hasFanoutRisk" content="存在 1:N 或 M:N 维表关联，聚合查询可能触发行数膨胀（Fan-out）">
-                  <a-tag size="small" color="orange" bordered>扇出风险</a-tag>
+                <a-tooltip
+                  v-if="record.hasFanoutRisk"
+                  content="存在 1:N 或 M:N 维表关联，聚合查询可能触发行数膨胀"
+                >
+                  <span class="dm-warn-pill">扇出</span>
                 </a-tooltip>
-              </a-space>
+              </div>
             </template>
           </a-table-column>
 
-          <a-table-column title="已绑指标" :width="95">
+          <a-table-column title="指标 / 预聚合" :width="134">
             <template #cell="{ record }">
-              <a-tag :color="metricCountFor(record.model_code) ? 'green' : 'gray'" size="small" bordered>
-                {{ metricCountFor(record.model_code) }} 个
-              </a-tag>
+              <div class="dm-stat-cell">
+                <span :class="metricCountFor(record.model_code) ? 'dm-stat-strong' : 'dm-stat-muted'">
+                  {{ metricCountFor(record.model_code) }} 指标
+                </span>
+                <span class="dm-stat-sep">/</span>
+                <span :class="record.preAggs?.length ? 'dm-stat-accent' : 'dm-stat-muted'">
+                  {{ record.preAggs?.length || 0 }} 宽表
+                </span>
+              </div>
             </template>
           </a-table-column>
 
-          <a-table-column title="预聚合加速" :width="110">
-            <template #cell="{ record }">
-              <a-tag :color="record.preAggs?.length ? 'purple' : 'gray'" size="small" bordered>
-                {{ record.preAggs?.length || 0 }} 张宽表
-              </a-tag>
-            </template>
-          </a-table-column>
-
-          <a-table-column title="健康度" :width="105">
+          <a-table-column title="健康度" :width="88">
             <template #cell="{ record }">
               <a-popover
                 v-if="record.health?.issues?.length"
@@ -105,14 +107,13 @@
                 trigger="hover"
                 position="left"
               >
-                <a-tag
-                  size="small"
-                  :color="record.health.status === 'ERROR' ? 'red' : 'orange'"
-                  bordered
-                  style="cursor: pointer"
-                >
-                  {{ record.health.status === 'ERROR' ? '风险' : '提醒' }} {{ record.health.score }}
-                </a-tag>
+                <span class="dm-health-badge is-clickable">
+                  <span
+                    class="dm-health-dot"
+                    :class="record.health.status === 'ERROR' ? 'is-error' : 'is-warn'"
+                  />
+                  <span>{{ record.health.score }}</span>
+                </span>
                 <template #content>
                   <div class="health-popover-list">
                     <div v-for="(iss, iIdx) in record.health.issues" :key="iIdx" class="health-popover-item">
@@ -124,19 +125,20 @@
                   </div>
                 </template>
               </a-popover>
-              <a-tag v-else size="small" color="green" bordered>
-                健康 {{ record.health?.score ?? 100 }}
-              </a-tag>
+              <span v-else class="dm-health-badge">
+                <span class="dm-health-dot is-ok" />
+                <span>{{ record.health?.score ?? 100 }}</span>
+              </span>
             </template>
           </a-table-column>
 
-          <a-table-column title="操作" :width="255">
+          <a-table-column title="操作" :width="156" align="right">
             <template #cell="{ record }">
-              <a-space size="small">
-                <a-button size="small" type="primary" @click="openBuilder(record)">进入建模</a-button>
-                <a-button size="small" @click="emit('navigate', 'adhoc')">自助分析</a-button>
+              <div class="dm-row-actions">
+                <a-button size="mini" type="text" @click="openBuilder(record)">建模</a-button>
+                <a-button size="mini" type="text" @click="emit('navigate', 'adhoc')">分析</a-button>
                 <a-dropdown trigger="click">
-                  <a-button size="small">更多 ▾</a-button>
+                  <a-button size="mini" type="text" class="dm-more-btn">更多 ▾</a-button>
                   <template #content>
                     <a-doption @click="emit('navigate', 'metrics')">配置指标</a-doption>
                     <a-doption @click="openYamlModal(record.model_code)">导出 YAML</a-doption>
@@ -150,7 +152,7 @@
                     </a-doption>
                   </template>
                 </a-dropdown>
-              </a-space>
+              </div>
             </template>
           </a-table-column>
         </template>
@@ -216,10 +218,10 @@
         </a-space>
       </div>
 
-      <!-- 四步引导导航条 -->
-      <div class="studio-steps dmp-card">
+      <!-- 引导导航条（新建模式仅展示 1~2 步；保存后解锁关联指标与预聚合） -->
+      <div class="studio-steps dmp-card" :class="{ 'is-create-mode': !isEdit }">
         <button
-          v-for="step in STUDIO_STEPS"
+          v-for="step in visibleStudioSteps"
           :key="step.key"
           type="button"
           class="studio-step-item"
@@ -756,7 +758,15 @@
 
         <div class="step-footer-nav">
           <a-button size="small" @click="activeStep = 'schema'">← 上一步：表与关联</a-button>
-          <a-button type="primary" size="small" @click="activeStep = 'metrics'">下一步：查看关联指标 →</a-button>
+          <a-button v-if="isEdit" type="primary" size="small" @click="activeStep = 'metrics'">
+            下一步：查看关联指标 →
+          </a-button>
+          <a-space v-else size="small" align="center">
+            <span class="create-step-hint">保存后可前往指标中心绑定指标或配置预聚合</span>
+            <a-button type="primary" size="small" :loading="saving" @click="submitModel">
+              保存并发布模型
+            </a-button>
+          </a-space>
         </div>
       </div>
 
@@ -1181,7 +1191,7 @@
     <!-- ==================== 跨模型 Drill-Across 联合查询抽屉 ==================== -->
     <a-drawer
       v-model:visible="drillAcrossDrawerVisible"
-      title="跨模型指标联合查询（Kimball Drill-Across）"
+      title="跨模型指标联合查询"
       :width="920"
       :footer="false"
     >
@@ -1489,7 +1499,6 @@ const hasFanoutRisk = computed(() =>
 );
 
 const totalDimsCount = computed(() => models.value.reduce((acc, m) => acc + (m.dimensions?.length || 0), 0));
-const preAggModelCount = computed(() => models.value.filter((m) => (m.preAggs?.length || 0) > 0).length);
 const domainOptions = computed(() => Array.from(new Set(models.value.map((m) => m.domain_code || 'default'))));
 
 const filteredModels = computed(() => {
@@ -1510,6 +1519,10 @@ function metricCountFor(modelCode: string) {
 
 const boundMetrics = computed(() =>
   form.modelCode ? allMetrics.value.filter((m) => m.model_code === form.modelCode) : []
+);
+
+const visibleStudioSteps = computed(() =>
+  isEdit.value ? STUDIO_STEPS : STUDIO_STEPS.filter((s) => s.key === 'schema' || s.key === 'dims')
 );
 
 function stepBadge(key: StepKey): string {
@@ -2291,10 +2304,15 @@ async function submitModel() {
           metrics: p.metrics,
         })),
     };
+    const wasNew = !isEdit.value;
     const saved = await dmpApi.saveDataModel(payload);
     isEdit.value = true;
     editingModelHealth.value = saved?.health || editingModelHealth.value;
-    Message.success('语义模型已保存并发布生效');
+    Message.success(
+      wasNew
+        ? '语义模型已创建并发布，已解锁「关联指标」与「预聚合加速」'
+        : '语义模型已保存并发布生效'
+    );
     await loadAll();
     const fresh = models.value.find((m) => m.model_code === form.modelCode.trim());
     if (fresh?.health) editingModelHealth.value = fresh.health;
@@ -2331,14 +2349,150 @@ onMounted(loadAll);
 </script>
 
 <style scoped>
+.dm-list-card {
+  padding: 16px 18px;
+}
+.dm-list-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.dm-toolbar-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.dm-toolbar-meta {
+  font-size: 12px;
+  color: var(--dmp-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.dm-model-cell {
+  min-width: 0;
+}
+.dm-model-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .model-name-link {
   font-weight: 600;
+  font-size: 13.5px;
   color: var(--dmp-text);
   cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .model-name-link:hover {
   color: var(--dmp-accent);
-  text-decoration: underline;
+}
+.dm-model-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--dmp-text-muted);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dm-domain-pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--dmp-surface-subtle);
+  color: var(--dmp-text-secondary);
+}
+.dm-filter-pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--dmp-accent-soft);
+  color: var(--dmp-accent);
+}
+.dm-fact-table {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--dmp-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dm-stat-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--dmp-text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dm-stat-strong {
+  color: var(--dmp-text);
+  font-weight: 500;
+}
+.dm-stat-accent {
+  color: var(--dmp-accent);
+  font-weight: 500;
+}
+.dm-stat-muted {
+  color: var(--dmp-text-muted);
+}
+.dm-stat-sep {
+  color: var(--dmp-border);
+}
+.dm-warn-pill {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 125, 0, 0.1);
+  color: #d96b00;
+}
+.dm-health-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dmp-text);
+}
+.dm-health-badge.is-clickable {
+  cursor: pointer;
+}
+.dm-health-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dm-health-dot.is-ok {
+  background: #00b42a;
+}
+.dm-health-dot.is-warn {
+  background: #ff7d00;
+}
+.dm-health-dot.is-error {
+  background: #f53f3f;
+}
+.dm-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.dm-more-btn {
+  color: var(--dmp-text-secondary);
 }
 
 .studio-shell {
@@ -2392,6 +2546,13 @@ onMounted(loadAll);
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
   padding: 10px 12px;
+}
+.studio-steps.is-create-mode {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.create-step-hint {
+  font-size: 12px;
+  color: var(--dmp-text-secondary);
 }
 
 .studio-step-item {
